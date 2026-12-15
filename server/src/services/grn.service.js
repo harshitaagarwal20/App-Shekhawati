@@ -85,7 +85,6 @@ import { env } from '../config/env.js';
 import * as engine from './approvalEngine.js';
 import {
   DEFAULT_LOCATION,
-  assertRollNoAvailable,
   createRoll,
   describeFabricName,
   describeItem,
@@ -939,6 +938,23 @@ async function createDocumentInternal(input, actor) {
     );
   }
 
+  // A roll number is unique within one receipt - across all its lines, not
+  // just within each. Refused here, before anything is written, by line.
+  const firstLineOf = new Map();
+  for (const [i, prep] of prepared.entries()) {
+    for (const roll of prep.rollsIn) {
+      if (!roll.rollNo) continue;
+      if (firstLineOf.has(roll.rollNo)) {
+        throw ApiError.badRequest(
+          `Roll number ${roll.rollNo} appears on line ${firstLineOf.get(roll.rollNo)} and ` +
+            `line ${i + 1} of this receipt. A roll number can be used only once on a receipt.`,
+          { field: 'rolls' },
+        );
+      }
+      firstLineOf.set(roll.rollNo, i + 1);
+    }
+  }
+
   return prisma.$transaction(
     async (tx) => {
       // Every PO this delivery moves, locked before anything is read or
@@ -1057,13 +1073,10 @@ async function prepareLine(input) {
     : null;
 
   const location = input.location ?? DEFAULT_LOCATION;
+  // normaliseRolls refuses a roll number repeated within this line; repeats
+  // across lines are refused by the caller. A number used on another receipt
+  // is fine - mills restart their roll numbers.
   const rollsIn = normaliseRolls(input, receivingQty, po);
-
-  // Roll numbers are checked before the transaction as well as inside it, so a
-  // five-roll delivery fails on the typo rather than halfway through the write.
-  for (const roll of rollsIn) {
-    if (roll.rollNo) await assertRollNoAvailable(prisma, roll.rollNo);
-  }
 
   return { input, po, gatePass, receivingQty, inventoryRate, assessment, gst, location, rollsIn };
 }

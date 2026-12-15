@@ -241,7 +241,7 @@ export async function postCuttingFabric(tx, { doc, fabricIssue, figures, actor }
   if (remnant.greaterThan(0)) {
     const siblings = await tx.fabricRoll.count({ where: { parentRollId: roll.id } });
     const remnantNo = `${roll.rollNo}-R${siblings + 1}`;
-    await assertRollNoAvailable(tx, remnantNo);
+    await assertRollNoAvailable(tx, remnantNo, { grnId: roll.grnId });
     remnantRoll = await tx.fabricRoll.create({
       data: {
         rollNo: remnantNo,

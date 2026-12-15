@@ -1862,8 +1862,11 @@ export async function rollOptions({ orderId, colorCode, stage, location, include
       poId: r.grn?.purchaseOrder?.poId ?? null,
       orderNo: r.grn?.purchaseOrder?.order?.orderNo ?? null,
       forThisOrder: orderId ? r.grn?.purchaseOrder?.order?.id === orderId : null,
+      // A roll number repeats across receipts - mills restart them - so the
+      // receipt is part of the label: two rolls "250" read differently here.
       label:
-        `${r.rollNo} - ${[r.fabricName, ...extra].filter(Boolean).join(' / ')} ` +
+        `${r.rollNo}${r.grn?.grnNo ? ` (${r.grn.grnNo})` : ''} - ` +
+        `${[r.fabricName, ...extra].filter(Boolean).join(' / ')} ` +
         (r.shade ? `[shade ${r.shade}] ` : '') +
         `(${D(r.balanceQty).toFixed(2)} ${r.uom})`,
     };

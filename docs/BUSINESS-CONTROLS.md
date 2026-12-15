@@ -14,7 +14,7 @@ nothing.
 
 | Where | What |
 |---|---|
-| Database | `UNIQUE` on `order_no`, `quotation_no`, `po_id`, `gate_pass_no`, `grn_no`, `issue_no`, `dye_issue_no`, `receipt_no`, `printing_no`, `scrutiny_no`, `approval_no`, `challan_no`, `roll_no`, `item_code`, `planning_no` |
+| Database | `UNIQUE` on `order_no`, `quotation_no`, `po_id`, `gate_pass_no`, `grn_no`, `issue_no`, `dye_issue_no`, `receipt_no`, `printing_no`, `scrutiny_no`, `approval_no`, `challan_no`, `roll_no` (per receipt), `item_code`, `planning_no` |
 | Database | `UNIQUE (purchase_order_id, bill_no)` on `grns` — one vendor bill is receipted once |
 | Database | `UNIQUE (order_id, COALESCE(container_no,''), round)` on `plan_approvals` — one order cannot have two version 2s |
 | Service | Every `create()` checks for the clash first and raises a sentence naming the document that already holds the number, rather than letting a constraint violation surface |
@@ -32,10 +32,12 @@ only place a document number comes from, and it is server-side by construction.
 
 | Where | What |
 |---|---|
-| Database | `UNIQUE` on `fabric_rolls.roll_no` |
-| Service | `assertRollNoAvailable()` — checked before the write, and again inside the GRN transaction |
-| Service | `normaliseRolls()` refuses a single receipt that lists the same roll number twice |
-| Message | Names the GRN and vendor that already own the number, and says the number is never reused — including after deletion |
+| Rule | A roll number is unique **within one receipt**, not across all stock. Mills restart their roll numbers, so roll 250 for one buyer and roll 250 for another are both accepted |
+| Database | Partial `UNIQUE` on `fabric_rolls (grn_id, roll_no)`, live (not written-off) rolls only |
+| Service | `normaliseRolls()` refuses a GRN line that lists the same roll number twice; `createDocumentInternal()` refuses it across the lines of a multi-line receipt; `assertRollNoAvailable()` checks again inside the transaction |
+| Message | Names the receipt that already has the number |
+| Not checked | Opening-balance rolls (no GRN) |
+| Display | The fabric-issue roll picker shows the GRN next to the roll number, so repeated numbers read differently |
 
 ---
 

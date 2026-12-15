@@ -281,7 +281,7 @@ describe('F-04 - a posted receipt can be corrected', { skip: skipIfNoDb() }, () 
      * A reversal that undoes the stock and then refuses the correction has
      * moved the problem rather than solved it. Both the bill number and the
      * roll label have to come back, and each is freed by its own partial
-     * unique index - grns_live_bill_per_po and fabric_rolls_live_roll_no.
+     * unique index - grns_live_bill_per_po and fabric_rolls_live_roll_no_per_grn.
      */
     const right = await receive({ qty: 4, billNo, rollNo });
 
@@ -302,6 +302,41 @@ describe('F-04 - a posted receipt can be corrected', { skip: skipIfNoDb() }, () 
     assert.ok(writtenOff, 'the written-off row stays, explaining what happened to the first one');
     assert.equal(D(writtenOff.balanceQty).toFixed(4), '0.0000');
     assert.ok(writtenOff.deletedAt, 'a written-off roll is out of every live-roll query');
+  });
+
+  test('a roll number repeats across receipts, but not within one', async () => {
+    const rollNo = `F04T${stamp}`.slice(0, 40);
+
+    /*
+     * Mills restart their roll numbers: roll "250" arrives for one buyer and
+     * another roll "250" for a different buyer a month later. Both have to be
+     * enterable under the number printed on them.
+     */
+    const first = await receive({ qty: 4, rollNo });
+    const second = await receive({ qty: 4, rollNo });
+    assert.notEqual(first.id, second.id);
+    const live = await prisma.fabricRoll.count({ where: { rollNo, writtenOffAt: null } });
+    assert.equal(live, 2, 'the same roll number must be accepted on a second receipt');
+
+    // The same number twice on ONE receipt is a typing slip, and is refused.
+    await assert.rejects(
+      () =>
+        grnSvc.create(
+          {
+            purchaseOrderId: po.id,
+            billNo: `F04-DUP-${stamp}`,
+            purpose: 'RAW_MATERIAL',
+            receivingQty: '4',
+            rolls: [
+              { rollNo, qty: '2' },
+              { rollNo, qty: '2' },
+            ],
+            acknowledgeToleranceBreach: true,
+          },
+          maker,
+        ),
+      (e) => /appears twice/i.test(e.message),
+    );
   });
 });
 

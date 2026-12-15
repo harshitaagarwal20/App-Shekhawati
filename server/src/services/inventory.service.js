@@ -34,11 +34,12 @@
  *  client, that refusal rolls the whole caller back - the issue document and
  *  the movement fail together or succeed together.
  *
- *  ROLL NUMBERS ARE UNIQUE, AND A ROLL REMEMBERS WHERE IT CAME FROM.
+ *  ROLL NUMBERS ARE UNIQUE WITHIN A RECEIPT, AND A ROLL REMEMBERS WHERE IT CAME FROM.
  *
- *  `roll_no` is UNIQUE in the database. `assertRollNoAvailable()` turns the
- *  resulting constraint violation into a sentence a store keeper can act on,
- *  before the write rather than after it. `rollTraceability()` walks
+ *  `roll_no` is UNIQUE per GRN in the database - mills restart their roll
+ *  numbers, so the same label can arrive again on a later receipt.
+ *  `assertRollNoAvailable()` turns the constraint into a sentence a store
+ *  keeper can act on, before the write rather than after it. `rollTraceability()` walks
  *  roll -> GRN -> PO -> order and back down through every movement the roll has
  *  ever been part of.
  */
@@ -876,62 +877,66 @@ export async function rebuildBalances({ dryRun = false } = {}) {
 // ===========================================================================
 
 /**
- * Refuses a roll number that is already in use.
+ * Refuses a roll number already used on the same receipt.
  *
- * The UNIQUE index on roll_no is what actually guarantees this; the point of
- * checking first is the message. A store keeper who has just re-used FAB-014
- * needs to be told which GRN already owns it, not handed a constraint name.
+ * A roll number is unique WITHIN ONE RECEIPT, not across all stock. Roll
+ * numbers are the mill's labels and mills restart them, so roll "250" for one
+ * buyer and roll "250" for another are two different rolls and both must be
+ * enterable under the number printed on them. The same number twice on one GRN
+ * is a typing slip, and that is what this refuses.
+ *
+ * "One receipt" is the whole GRN document - every line of a multi-line
+ * receipt - so the scope is the GRN header, found from `grnId`. The partial
+ * unique index `fabric_rolls_live_roll_no_per_grn` backs this per GRN line; the
+ * point of checking first is the message, and the cross-line case the index
+ * cannot see.
+ *
+ * A roll with no GRN (an opening balance) has no receipt to clash within, so
+ * it is not checked.
  *
  * @param {import('@prisma/client').Prisma.TransactionClient} tx
+ * @param {string} rollNo
+ * @param {{ grnId?: string|null, excludeId?: string }} [scope]
  */
-export async function assertRollNoAvailable(tx, rollNo, { excludeId } = {}) {
-  const clash = await tx.fabricRoll.findFirst({
-    where: { rollNo, ...(excludeId ? { id: { not: excludeId } } : {}) },
-    select: {
-      id: true,
-      rollNo: true,
-      deletedAt: true,
-      writtenOffAt: true,
-      grn: { select: { grnNo: true, grnDate: true, reversedAt: true } },
-      vendor: { select: { vendorName: true } },
-    },
-  });
-  if (!clash) return;
+export async function assertRollNoAvailable(tx, rollNo, { grnId, excludeId } = {}) {
+  if (!grnId) return;
+
+  const grn = await tx.grn.findUnique({ where: { id: grnId }, select: { headerId: true } });
+  if (!grn) return;
 
   /*
    * F-04 - A ROLL WRITTEN OFF BY A REVERSAL GIVES ITS NUMBER BACK.
    *
-   * "A roll number is never reused" is the right rule and this is its one
-   * genuine exception. FAB-0123 is a label printed on a physical roll of
-   * cloth in the store. If the receipt that booked it in said 1,000 metres
-   * when the roll holds 100, the reversal writes the roll record off - but the
-   * cloth is still on the rack with the same label on it, and re-keying the
-   * receipt correctly HAS to be able to say FAB-0123 again.
+   * FAB-0123 is a label printed on a physical roll of cloth in the store. If
+   * the receipt that booked it in said 1,000 metres when the roll holds 100,
+   * the reversal writes the roll record off - but the cloth is still on the
+   * rack with the same label on it, and re-keying the receipt correctly HAS to
+   * be able to say FAB-0123 again.
    *
-   * Refusing would leave the storeman with a physical roll they cannot enter
-   * under its own number, which is a worse lie than the one the reversal
-   * corrected. So a soft-deleted roll whose receipt was reversed does not
-   * block: the number is free, and the written-off row stays in the register
-   * explaining what happened to it.
-   *
-   * Keyed on `writtenOffAt` and not on `deletedAt`, so it is exactly as narrow
-   * as it should be: a roll deleted for any other reason still holds its
-   * number. The same column conditions the partial unique index behind this
-   * check, so the application and the database agree on which numbers are
-   * free - this function turns the database's answer into a sentence, and it
-   * must not give a different one.
+   * So written-off rolls are filtered out in the query, not inspected after
+   * it: with a written-off and a live row both carrying the number, a
+   * findFirst that could land on either would sometimes wave a real clash
+   * through to the database. Keyed on `writtenOffAt` and not on `deletedAt`,
+   * so a roll deleted for any other reason still holds its number. The same
+   * column conditions the partial unique index, so the application and the
+   * database agree on which numbers are free.
    */
-  if (clash.writtenOffAt) return;
+  const clash = await tx.fabricRoll.findFirst({
+    where: {
+      rollNo,
+      writtenOffAt: null,
+      grn: { headerId: grn.headerId },
+      ...(excludeId ? { id: { not: excludeId } } : {}),
+    },
+    select: { id: true, deletedAt: true, grn: { select: { grnNo: true } } },
+  });
+  if (!clash) return;
 
-  const provenance = clash.grn
-    ? ` It was received on ${clash.grn.grnNo}` +
-      (clash.vendor ? ` from ${clash.vendor.vendorName}` : '') +
-      '.'
-    : '';
   throw new ApiError(
     409,
-    `Roll number ${rollNo} already exists.${provenance}` +
-      (clash.deletedAt ? ' That roll is deleted, but its number is never reused.' : ''),
+    `Roll number ${rollNo} is already on this receipt (${clash.grn?.grnNo}). ` +
+      'A roll number can be used only once on a receipt.' +
+      (clash.deletedAt ? ' That roll is deleted, but its number stays taken on this receipt.' : ''),
     {
       code: ERROR_CODES.DUPLICATE_ROLL_NO,
       details: { field: 'rollNo', existingRollId: clash.id },
@@ -947,7 +952,7 @@ export async function assertRollNoAvailable(tx, rollNo, { excludeId } = {}) {
  */
 export async function createRoll(tx, roll, actorId) {
   const rollNo = roll.rollNo?.trim() || (await nextNumber('FABRIC_ROLL', { tx }));
-  await assertRollNoAvailable(tx, rollNo);
+  await assertRollNoAvailable(tx, rollNo, { grnId: roll.grnId });
 
   return tx.fabricRoll.create({
     data: {
