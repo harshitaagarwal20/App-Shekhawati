@@ -17,7 +17,6 @@ import { useOptionalColumns } from '../../hooks/useOptionalColumns.js';
 import {
   orders as ordersApi,
   purchaseOrders as poApi,
-  styles as stylesApi,
   vendors as vendorsApi,
 } from '../../services/erp.js';
 import {
@@ -34,12 +33,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
-import { fmtDate, fmtMoney, fmtNum } from '../../utils/format.js';
+import { fmtDate, fmtMoney, fmtNum, fmtOrder, fmtVendor } from '../../utils/format.js';
 import PurchaseOrderForm from './PurchaseOrderForm.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const STATUS_OPTIONS = [
   { value: 'PENDING', label: 'Pending' },
@@ -49,10 +50,6 @@ const STATUS_OPTIONS = [
   { value: 'CANCELLED', label: 'Cancelled' },
 ];
 
-const ORDER_TYPE_OPTIONS = [
-  { value: 'AS_PER_STYLE', label: 'As per style' },
-  { value: 'BULK', label: 'Bulk' },
-];
 
 /**
  * What this register can show, and what it shows unasked.
@@ -96,23 +93,22 @@ export default function PurchaseOrderList() {
       status: '',
       vendorId: '',
       orderId: '',
-      styleId: '',
-      orderMode: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
   const [vendorOptions, setVendorOptions] = useState([]);
   const [orderOptions, setOrderOptions] = useState([]);
-  const [styleOptions, setStyleOptions] = useState([]);
   const [creating, setCreating] = useState(false);
   const [banner, setBanner] = useState(null);
 
   const canCreate = can('PURCHASE_ORDER.CREATE');
+  const canEdit = can('PURCHASE_ORDER.EDIT');
 
   useEffect(() => {
     vendorsApi.options().then(setVendorOptions).catch(loadFailed(setVendorOptions, 'vendors'));
     ordersApi.options().then(setOrderOptions).catch(loadFailed(setOrderOptions, 'orders'));
-    stylesApi.options().then(setStyleOptions).catch(loadFailed(setStyleOptions, 'styles'));
   }, []);
 
   return (
@@ -161,7 +157,7 @@ export default function PurchaseOrderList() {
               <TextInput
                 id="po-search"
                 type="search"
-                placeholder="Search PO ID, item, HSN, container, remarks..."
+                placeholder="Search PO ID, item, HSN, container, remarks…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -172,7 +168,7 @@ export default function PurchaseOrderList() {
             <RecordSelect
               id="po-f-vendor"
               options={vendorOptions}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All vendors"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
@@ -183,23 +179,13 @@ export default function PurchaseOrderList() {
             <RecordSelect
               id="po-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
             />
           </Field>
 
-          <Field label="Style" htmlFor="po-f-style">
-            <RecordSelect
-              id="po-f-style"
-              options={styleOptions}
-              getLabel={(s) => s.styleNo}
-              placeholder="All styles"
-              value={list.filters.styleId ?? ''}
-              onChange={(e) => list.setFilter('styleId', e.target.value)}
-            />
-          </Field>
 
           <Field label="Status" htmlFor="po-f-status">
             <EnumSelect
@@ -210,16 +196,9 @@ export default function PurchaseOrderList() {
               onChange={(e) => list.setFilter('status', e.target.value)}
             />
           </Field>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
 
-          <Field label="Order type" htmlFor="po-f-type">
-            <EnumSelect
-              id="po-f-type"
-              options={ORDER_TYPE_OPTIONS}
-              placeholder="All"
-              value={list.filters.orderMode ?? ''}
-              onChange={(e) => list.setFilter('orderMode', e.target.value)}
-            />
-          </Field>
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -247,7 +226,7 @@ export default function PurchaseOrderList() {
               {list.loading && (
                 <tr>
                   <td colSpan={cols.colSpan} className="loading-row">
-                    <Spinner label="Loading purchase orders..." />
+                    <Spinner label="Loading purchase orders…" />
                   </td>
                 </tr>
               )}
@@ -282,16 +261,16 @@ export default function PurchaseOrderList() {
                   >
                     <td className="code">{doc.poNo}</td>
                     <td className="nowrap">{fmtDate(doc.poDate)}</td>
-                    <td>
+                    <td style={{ minWidth: 220 }}>
                       {first?.item}
                       {first && (first.subCategory || first.accessoriesItem) && (
-                        <span className="faint"> · {first.subCategory ?? [first.accessoriesItem, first.accessoryType].filter(Boolean).join(' · ')}</span>
+                        <span className="faint">, {first.subCategory ?? first.accessoriesItem}</span>
                       )}
                       {more > 0 && <div className="faint">+ {more} more item{more === 1 ? '' : 's'}</div>}
                     </td>
-                    <td>{doc.vendor?.vendorName ?? '-'}</td>
+                    <td style={{ minWidth: 140 }}>{doc.vendor?.vendorName ?? '-'}</td>
                     {cols.show('uom') && <td>{doc.uom ?? 'Mixed'}</td>}
-                    <td className="num">{doc.orderQty == null ? <span className="faint">Mixed UOM</span> : fmtNum(doc.orderQty)}</td>
+                    <td className="num nowrap">{doc.orderQty == null ? <span className="faint">Mixed UOM</span> : fmtNum(doc.orderQty)}</td>
                     {cols.show('rate') && <td className="num">{single ? fmtNum(single.rate, { decimals: 4 }) : '-'}</td>}
                     <td className="num">
                       <strong>{fmtMoney(doc.totalAmount)}</strong>
@@ -315,7 +294,16 @@ export default function PurchaseOrderList() {
                     <td>
                       <StatusBadge status={doc.status} />
                     </td>
-                    <td />
+                    {/* Lines are edited one by one on the document, so Edit
+                        opens it - while anything on it is still undecided. */}
+                    <td className="actions">
+                      {canEdit && ['PENDING', 'PARTLY_APPROVED'].includes(doc.approvalStatus) && (
+                        <button type="button" className="btn btn-sm"
+                          onClick={(e) => { e.stopPropagation(); navigate(`/purchase-orders/documents/${doc.id}`); }}>
+                          Edit
+                        </button>
+                      )}
+                    </td>
                   </tr>
                   );
                 })}
@@ -336,6 +324,7 @@ export default function PurchaseOrderList() {
         <Modal title="New purchase order" size="wide" onClose={() => setCreating(false)}>
           <PurchaseOrderForm
             onCancel={() => setCreating(false)}
+            onAddItem={(fromPo) => navigate('/purchase-orders/new-document', { state: { fromPo } })}
             onSaved={(saved) => {
               setCreating(false);
               setBanner({

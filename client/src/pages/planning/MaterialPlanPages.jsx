@@ -35,13 +35,14 @@
  * ---------------------------------------------------------------------------
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { useResourceList } from '../../hooks/useResourceList.js';
 import { materialPlans as mpApi, orders as ordersApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   EmptyState,
   Field,
   Modal,
@@ -52,13 +53,16 @@ import {
   Spinner,
   TextArea,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import {} from '../../components/form.jsx';
 import { StateBadge, WorkflowTrail } from '../../components/workflow.jsx';
-import { fmtDate, fmtEnum, fmtNum, fmtPctFromFraction, todayInput } from '../../utils/format.js';
+import { fmtDate, fmtEnum, fmtNum, fmtOrderStyle, fmtPctFromFraction, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
+import { DocTitle } from '../shared/Detail.jsx';
 
 const CATEGORY_LABEL = {
   FABRIC: 'Fabric',
@@ -92,8 +96,6 @@ function LineTable({ lines = [] }) {
                 <td>{l.lineNo}</td>
                 <td>
                   {l.description ?? l.accessoriesItem ?? l.subCategory ?? l.itemCategory}
-                  {/* Which button: the line an 18L and a 24L button split into. */}
-                  {l.accessoryType && <span className="muted"> · {l.accessoryType}</span>}
                   {/* The multiplication, in words, so a signed figure can always
                       be re-checked by hand. */}
                   {l.requirementBasis && <div className="faint small">{l.requirementBasis}</div>}
@@ -132,7 +134,7 @@ function SkippedNotice({ skipped = [] }) {
           <li key={i}>
             {s.itemCategory}
             {s.accessoriesItem ? ` / ${s.accessoriesItem}` : ''}
-            {s.accessoryType ? ` / ${s.accessoryType}` : ''} — {s.reason}
+            : {s.reason}
           </li>
         ))}
       </ul>
@@ -151,7 +153,7 @@ export function MaterialPlanList({ title = 'Material Plans' }) {
   const list = useResourceList((params) => mpApi.list(params), {
     defaultSort: 'planDate',
     defaultDir: 'desc',
-    initialFilters: { approvalStatus: '', orderId: '' },
+    initialFilters: { approvalStatus: '', orderId: '', dateFrom: '', dateTo: '' },
   });
 
   const [creating, setCreating] = useState(false);
@@ -199,6 +201,8 @@ export function MaterialPlanList({ title = 'Material Plans' }) {
             ))}
           </select>
         </Field>
+        <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+        <ClearFilters list={list} />
       </div>
 
       {list.error && <Alert kind="error">{list.error}</Alert>}
@@ -282,6 +286,8 @@ function CreateMaterialPlanModal({ onClose, onSaved }) {
   const [orderId, setOrderId] = useState('');
   const [planDate, setPlanDate] = useState(todayInput());
   const [containerNo, setContainerNo] = useState('');
+  /** The container last filled in from an order, so a typed one is never replaced. */
+  const autoContainer = useRef('');
   const [remarks, setRemarks] = useState('');
 
   const [preview, setPreview] = useState(null);
@@ -290,8 +296,10 @@ function CreateMaterialPlanModal({ onClose, onSaved }) {
   const [error, setError] = useState('');
 
   useEffect(() => {
+    // options(), not list(): it carries each order's container (see
+    // withContainers in buyerOrder.service.js) for the field below.
     ordersApi
-      .list({ pageSize: 100 })
+      .options()
       .then((r) => setOrderOptions(Array.isArray(r) ? r : (r?.rows ?? [])))
       .catch(loadFailed(setOrderOptions, 'orders'));
   }, []);
@@ -331,7 +339,7 @@ function CreateMaterialPlanModal({ onClose, onSaved }) {
         await mpApi.create({
           orderId,
           planDate,
-          containerNo: containerNo || null,
+          containerNo: containerNo.trim(),
           remarks: remarks || null,
         }),
       );
@@ -341,7 +349,7 @@ function CreateMaterialPlanModal({ onClose, onSaved }) {
     }
   }
 
-  const ready = orderId && preview?.lines?.length > 0 && !previewing;
+  const ready = orderId && containerNo.trim() && preview?.lines?.length > 0 && !previewing;
 
   return (
     <Modal
@@ -375,22 +383,30 @@ function CreateMaterialPlanModal({ onClose, onSaved }) {
           */}
           <RecordSelect
             value={orderId}
-            onChange={(e) => setOrderId(e.target.value)}
+            onChange={(e) => {
+              setOrderId(e.target.value);
+              // The order's container, unless one has been typed.
+              const auto = orderOptions.find((o) => o.id === e.target.value)?.containerNo ?? '';
+              setContainerNo((c) => (!c || c === autoContainer.current ? auto : c));
+              autoContainer.current = auto;
+            }}
             options={orderOptions}
             getValue={(o) => o.id}
-            getLabel={(o) => `${o.orderNo} — ${o.style?.styleNo ?? ''}`.trim()}
-            placeholder="Select an order..."
+            getLabel={fmtOrderStyle}
+            placeholder="Select an order…"
           />
         </Field>
         <Field label="Plan date">
           <TextInput type="date" value={planDate} onChange={(e) => setPlanDate(e.target.value)} />
         </Field>
-        <Field label="Container no">
-          <TextInput value={containerNo} onChange={(e) => setContainerNo(e.target.value)} />
+        <Field label="Container No" required>
+          <TextInput value={containerNo} maxLength={40} onChange={(e) => setContainerNo(e.target.value)} />
         </Field>
-        <Field label="Remarks" className="span-2">
-          <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        <CollapsibleField className="span-2">
+          <Field label="Remarks">
+            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
       </div>
 
       {previewing && <Spinner label="Working out the requirement…" />}
@@ -473,7 +489,11 @@ export function MaterialPlanDetail() {
   return (
     <>
       <PageHeader
-        title={`${row.planNo} — material plan`}
+        title={
+          <DocTitle no={row.planNo}>
+            <StateBadge state={state} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/material-plans')}>
@@ -514,10 +534,6 @@ export function MaterialPlanDetail() {
         </Alert>
       )}
 
-      <div className="detail-head">
-        <StateBadge state={state} />
-      </div>
-
       {row.rejectionReason && state === 'REJECTED' && (
         <Alert kind="error">Rejected: {row.rejectionReason}</Alert>
       )}
@@ -530,10 +546,6 @@ export function MaterialPlanDetail() {
           <span>What to buy</span>
         </div>
         <div className="card-body">
-          <p className="muted dash-sub" style={{ marginTop: 0 }}>
-            Worked out from the style BOM when this plan was raised, and frozen. Editing the Style
-            Master will not change these figures — raise the next version instead.
-          </p>
           <LineTable lines={row.lines} />
         </div>
       </div>
@@ -597,7 +609,7 @@ function DriftPanel({ drift }) {
                   <td>{c.item}</td>
                   <td>{fmtEnum(c.kind)}</td>
                   <td className="num nowrap">
-                    {c.was ? fmtNum(c.was) : '—'} → {c.now ? fmtNum(c.now) : '—'} {c.uom ?? ''}
+                    {c.was ? fmtNum(c.was) : '-'} → {c.now ? fmtNum(c.now) : '-'} {c.uom ?? ''}
                   </td>
                 </tr>
               ))}

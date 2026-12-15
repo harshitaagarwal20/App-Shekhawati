@@ -10,24 +10,25 @@
 import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
-import { gatePasses as gpApi, purchaseOrders as poApi } from '../../services/erp.js';
+import { gatePasses as gpApi, jobWorks as jwApi, purchaseOrders as poApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   ConfirmDialog,
-  EnumSelect,
   Field,
+  MasterSelect,
   Modal,
   PageHeader,
-  RecordSelect,
   Spinner,
   StatusBadge,
   TextArea,
+  TextInput,
 } from '../../components/ui.jsx';
 
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
-import { PURPOSE_OPTIONS } from './GatePassList.jsx';
+import { Detail, DetailSection, DetailSections, DocTitle, TraceChain } from '../shared/Detail.jsx';
 import { QtyStepper } from '../../components/mobile.jsx';
 import { fmtDate, fmtDateTime, fmtEnum, fmtMoney, fmtNum } from '../../utils/format.js';
+import RollImport, { rollsTotal } from '../../components/RollImport.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 
 export default function GatePassDetail() {
@@ -40,12 +41,6 @@ export default function GatePassDetail() {
   const [banner, setBanner] = useState(null);
   const [clearing, setClearing] = useState(false);
   const [allocating, setAllocating] = useState(false);
-  const [allocDoc, setAllocDoc] = useState('');
-  const [allocPos, setAllocPos] = useState(null);
-  const [allocAllVendors, setAllocAllVendors] = useState(false);
-  const [allocPurpose, setAllocPurpose] = useState('');
-  const [allocBusy, setAllocBusy] = useState(false);
-  const [allocError, setAllocError] = useState('');
   const [reopening, setReopening] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -54,6 +49,7 @@ export default function GatePassDetail() {
   const canAllocate = can('GATE_PASS.EDIT');
   const canDelete = can('GATE_PASS.DELETE');
   const canPrint = can('GATE_PASS.EXPORT');
+  const canGrn = can('GRN.CREATE');
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -69,33 +65,6 @@ export default function GatePassDetail() {
   useEffect(() => {
     load();
   }, [load]);
-
-  /*
-   * ALLOCATION IS BY PURCHASE ORDER, PICKED FROM A LIST.
-   *
-   * It was a typed document number that could be a PO, a job work or a
-   * cutting challan. A typed number is a typo waiting to happen at a busy gate,
-   * and the business allocates inward loads to POs. So the choice is the
-   * approved POs that are still expecting goods - from this pass's vendor
-   * first, since that is who drove in.
-   */
-  const vendorId = gp?.vendorId ?? null;
-  useEffect(() => {
-    if (!allocating) return;
-    let live = true;
-    setAllocPos(null);
-    poApi
-      .options({
-        approvedOnly: 'true',
-        openOnly: 'true',
-        ...(vendorId && !allocAllVendors ? { vendorId } : {}),
-      })
-      .then((rows) => live && setAllocPos(rows.filter((po) => Number(po.pendingQty) > 0)))
-      .catch(() => live && setAllocPos([]));
-    return () => {
-      live = false;
-    };
-  }, [allocating, allocAllVendors, vendorId]);
 
   async function doDelete() {
     setBusy(true);
@@ -114,7 +83,7 @@ export default function GatePassDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading gate pass..." />
+          <Spinner label="Loading gate pass…" />
         </div>
       </div>
     );
@@ -126,7 +95,11 @@ export default function GatePassDetail() {
   return (
     <>
       <PageHeader
-        title={`${gp.type === 'INWARD' ? 'Inward' : 'Outward'} Gate Pass ${gp.gatePassNo}`}
+        title={
+          <DocTitle no={gp.gatePassNo} badge={gp.type === 'INWARD' ? 'Inward' : 'Outward'}>
+            <StatusBadge status={gp.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/gate-passes')}>
@@ -135,6 +108,11 @@ export default function GatePassDetail() {
             {canPrint && (
               <button type="button" className="btn" onClick={() => navigate(`/print/gate-pass/${gp.id}`)}>
                 Print
+              </button>
+            )}
+            {canGrn && editable.canRaiseGrn && grns.length === 0 && (
+              <button type="button" className="btn btn-primary" onClick={() => navigate(`/grns/new-document?gatePass=${gp.id}`)}>
+                Make GRN
               </button>
             )}
             {canClear && editable.canReopen && (
@@ -164,14 +142,12 @@ export default function GatePassDetail() {
       */}
       {!gp.linkedDocNo && (
         <Alert kind="warning">
-          <strong>Not allocated.</strong> This delivery was recorded at the gate from{' '}
-          {gp.partyName}
-          {gp.movementTime && ` at ${fmtDateTime(gp.movementTime)}`}, but has not been matched to a
-          purchase order yet. It cannot be cleared until it is.
+          <strong>Not allocated.</strong> {gp.partyName}
+          {gp.movementTime && `, ${fmtDateTime(gp.movementTime)}`}
           {canAllocate && (
             <span className="row" style={{ marginTop: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setAllocating(true)}>
-                Allocate to a PO
+                Allocate to a PO or job work
               </button>
             </span>
           )}
@@ -180,7 +156,7 @@ export default function GatePassDetail() {
 
       {gp.status === 'PENDING' && gp.linkedDocNo && (
         <Alert kind="warning">
-          This pass has not been cleared. The goods have not been confirmed as counted.
+          Not cleared.
           {canClear && (
             <span className="row" style={{ marginTop: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setClearing(true)}>
@@ -199,7 +175,7 @@ export default function GatePassDetail() {
 
       {gp.variationDirection && gp.variationDirection !== 'EXACT' && (
         <Alert kind={gp.variationDirection === 'SHORT' ? 'warning' : 'info'}>
-          {gp.variationDirection === 'SHORT' ? 'Short delivery' : 'Over delivery'} —{' '}
+          {gp.variationDirection === 'SHORT' ? 'Short delivery' : 'Over delivery'}:{' '}
           {gp.variationPctDisplay}% variation. {gp.variationCalculation}
         </Alert>
       )}
@@ -220,36 +196,55 @@ export default function GatePassDetail() {
         ].filter(Boolean)}
       />
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Gate Pass</div>
-        <div className="card-body">
-          <div className="value" style={{ fontSize: 18 }}>
-            <StatusBadge status={gp.status} />
-          </div>
-          <div className="sub">{fmtEnum(gp.purpose, 'not allocated')}</div>
-        </div>
-      </div>
+      <DetailSections>
+        <DetailSection title="Movement">
+          <Detail label="Date" value={fmtDate(gp.gatePassDate)} />
+          <Detail label="Party" value={gp.vendor?.vendorName ?? gp.partyName} />
+          <Detail label="Reference" value={gp.linkedDocNo} mono />
+          <Detail label="Purpose" value={fmtEnum(gp.purpose, 'Not allocated')} />
+          <Detail label="Item" value={gp.item} />
+          <Detail label="UOM" value={gp.uom} />
+          {gp.remarks && <Detail label="Remarks" value={gp.remarks} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Transport &amp; clearance">
+          <Detail label="Vehicle no" value={gp.vehicleNo} mono />
+          <Detail label="Driver name" value={gp.driverName} />
+          <Detail label="Cleared by" value={gp.clearedByName} showEmpty />
+          <Detail label="Cleared at" value={gp.clearedAt ? fmtDateTime(gp.clearedAt) : null} showEmpty />
+        </DetailSection>
+      </DetailSections>
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Gate pass</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="Gate Pass No" value={gp.gatePassNo} mono />
-            <Detail label="Date" value={fmtDate(gp.gatePassDate)} />
-            <Detail label="Type" value={gp.type === 'INWARD' ? 'Inward' : 'Outward'} />
-            <Detail label="Reference" value={gp.linkedDocNo} mono />
-            <Detail label="Item" value={gp.item} />
-            <Detail label="Party" value={gp.vendor?.vendorName ?? gp.partyName} />
-            <Detail label="UOM" value={gp.uom} />
-            <Detail label="Purpose" value={fmtEnum(gp.purpose)} />
-            <Detail label="Vehicle no" value={gp.vehicleNo} mono />
-            <Detail label="Driver name" value={gp.driverName} />
-            <Detail label="Cleared by" value={gp.clearedByName} showEmpty />
-            <Detail label="Cleared at" value={gp.clearedAt ? fmtDateTime(gp.clearedAt) : null} showEmpty />
-            {gp.remarks && <Detail label="Remarks" value={gp.remarks} className="span-2" />}
-          </DetailGrid>
+      {gp.lines.length > 1 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="card-header">Lines</div>
+          <TableWrap>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Reference</th>
+                  <th>Item</th>
+                  <th className="num">Qty</th>
+                  <th className="num">Received</th>
+                  <th className="num">Variation %</th>
+                </tr>
+              </thead>
+              <tbody>
+                {gp.lines.map((l) => (
+                  <tr key={l.lineNo}>
+                    <td>{l.lineNo}</td>
+                    <td className="code">{l.linkedDocNo}</td>
+                    <td>{l.item}</td>
+                    <td className="num nowrap">{fmtNum(l.qty)} {l.uom}</td>
+                    <td className="num">{l.receivedQty === null ? '-' : fmtNum(l.receivedQty)}</td>
+                    <td className="num">{l.receivedQty === null ? '-' : l.variationPctDisplay}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </TableWrap>
         </div>
-      </div>
+      )}
 
       {grns.length > 0 && (
         <div className="card" style={{ marginBottom: 16 }}>
@@ -308,107 +303,15 @@ export default function GatePassDetail() {
       )}
 
       {allocating && (
-        <Modal title={`Allocate ${gp.gatePassNo}`} size="narrow" onClose={() => setAllocating(false)}>
-          <div className="modal-body">
-            {allocError && <Alert kind="error">{allocError}</Alert>}
-            <p className="muted" style={{ marginTop: 0 }}>
-              {gp.partyName} delivered
-              {gp.movementTime && ` at ${fmtDateTime(gp.movementTime)}`}. Choose the purchase
-              order this load is for - the item, quantity and UOM are taken from it.
-            </p>
-            <Field
-              label="Purchase Order"
-              required
-              hint="Approved POs still waiting for goods. Each shows what is pending."
-              htmlFor="alloc-doc"
-            >
-              <RecordSelect
-                id="alloc-doc"
-                options={allocPos ?? []}
-                loading={allocPos === null}
-                getValue={(po) => po.poId}
-                getLabel={(po) =>
-                  [
-                    po.header?.poNo && po.header.poNo !== po.poId ? `${po.header.poNo} / ${po.poId}` : po.poId,
-                    [po.accessoriesItem ?? po.subCategory ?? po.item, po.accessoryType, po.colorCode]
-                      .filter(Boolean)
-                      .join(' '),
-                    `${fmtNum(po.pendingQty)} ${po.uom} pending`,
-                    po.vendor?.vendorName,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')
-                }
-                placeholder="Select the PO..."
-                value={allocDoc}
-                onChange={(e) => setAllocDoc(e.target.value)}
-              />
-            </Field>
-            {vendorId && (
-              <label className="row" style={{ gap: 6, fontSize: 12.5, marginTop: -6, marginBottom: 10 }}>
-                <input
-                  type="checkbox"
-                  checked={allocAllVendors}
-                  onChange={(e) => {
-                    setAllocAllVendors(e.target.checked);
-                    setAllocDoc('');
-                  }}
-                />
-                Show POs of all vendors
-              </label>
-            )}
-            {allocPos && allocPos.length === 0 && (
-              <Alert kind="warning">
-                No approved PO is waiting for goods
-                {vendorId && !allocAllVendors ? ' from this vendor' : ''}. The PO must be approved
-                before goods can be allocated to it.
-              </Alert>
-            )}
-            <Field label="Purpose" required htmlFor="alloc-purpose">
-              {/* An enum, not a Master List. This asked for a list called
-                  "Purpose", which is not one of the twenty-five that exist, so
-                  the control rendered "List unavailable" on a required field
-                  and the dialog could not be completed as intended. */}
-              <EnumSelect
-                id="alloc-purpose"
-                options={PURPOSE_OPTIONS}
-                value={allocPurpose}
-                onChange={(e) => setAllocPurpose(e.target.value)}
-              />
-            </Field>
-            <p className="faint" style={{ fontSize: 11.5, marginBottom: 0 }}>
-              A pass is allocated once. If it goes to the wrong PO, cancel it and raise the right
-              one - that leaves both facts on the record.
-            </p>
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="btn" onClick={() => setAllocating(false)}>Cancel</button>
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={allocBusy || !allocDoc.trim()}
-              onClick={async () => {
-                setAllocBusy(true);
-                setAllocError('');
-                try {
-                  await gpApi.allocate(gp.id, {
-                    linkedDocNo: allocDoc.trim(),
-                    purpose: allocPurpose || undefined,
-                  });
-                  setAllocating(false);
-                  setBanner({ kind: 'success', text: `${gp.gatePassNo} allocated to PO ${allocDoc.trim()}.` });
-                  await load();
-                } catch (e) {
-                  setAllocError(e.message);
-                } finally {
-                  setAllocBusy(false);
-                }
-              }}
-            >
-              {allocBusy ? 'Allocating...' : 'Allocate'}
-            </button>
-          </div>
-        </Modal>
+        <AllocateDialog
+          gatePass={gp}
+          onCancel={() => setAllocating(false)}
+          onDone={async (message) => {
+            setAllocating(false);
+            setBanner({ kind: 'success', text: message });
+            await load();
+          }}
+        />
       )}
 
       {deleting && (
@@ -426,9 +329,318 @@ export default function GatePassDetail() {
   );
 }
 
+let rollKey = 0;
+const blankRoll = () => ({ key: `roll-${++rollKey}`, rollNo: '', qty: '', shade: '' });
+
+/**
+ * Allocating a delivery. Against purchase orders, allocating IS receiving:
+ * the server puts the goods into stock in the same press (see allocate() in
+ * gatePass.service.js), so what is asked here beyond the PO lines is only
+ * what actually came in on each - and the rolls, for fabric.
+ */
+function AllocateDialog({ gatePass: gp, onCancel, onDone }) {
+  const vendorId = gp.vendorId ?? null;
+  const [options, setOptions] = useState(null);
+  const [allVendors, setAllVendors] = useState(false);
+  // In the order ticked: the first is line 1 of this pass, the rest further
+  // lines of the same delivery.
+  const [picked, setPicked] = useState([]);
+  const [received, setReceived] = useState({});
+  const [rolls, setRolls] = useState({});
+  const [acknowledge, setAcknowledge] = useState(false);
+  const [needsAck, setNeedsAck] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  /*
+   * ALLOCATION IS BY PURCHASE ORDER, PICKED FROM A LIST.
+   *
+   * A typed document number is a typo waiting to happen at a busy gate, so the
+   * choice is the approved POs still expecting goods - from this pass's vendor
+   * first, since that is who drove in - and the job work waiting to come back.
+   */
+  useEffect(() => {
+    let live = true;
+    setOptions(null);
+    const byVendor = vendorId && !allVendors ? { vendorId } : {};
+    Promise.all([
+      poApi.options({ approvedOnly: 'true', openOnly: 'true', ...byVendor }).catch(() => []),
+      jwApi.options({ pendingReturnOnly: 'true', ...byVendor }).catch(() => []),
+    ]).then(([pos, jobs]) => {
+      if (!live) return;
+      setOptions([
+        ...pos
+          .filter((po) => Number(po.pendingQty) > 0)
+          .map((po) => {
+            const poNo = po.header?.poNo ?? po.poId;
+            return {
+              docNo: po.poId,
+              kind: 'PO',
+              pendingQty: po.pendingQty,
+              uom: po.uom,
+              fabric: po.item === 'Fabric',
+              // Grouped by PO: who supplies it and who it is for are said once,
+              // in the heading. A bulk PO is for nobody yet, so only the vendor.
+              group: `PO ${poNo}`,
+              party: [po.vendor?.vendorName, po.order?.buyer?.buyerName].filter(Boolean).join(', '),
+              item: [po.accessoriesItem ?? po.subCategory ?? po.item, po.colorCode]
+                .filter(Boolean)
+                .join(' '),
+              line: po.poId !== poNo ? po.poId : null,
+              due: `${fmtNum(po.pendingQty)} ${po.uom} to arrive`,
+            };
+          }),
+        ...jobs.map((j) => ({
+          docNo: j.dyeIssueNo,
+          kind: 'JOB_WORK',
+          group: `Job work ${j.dyeIssueNo}`,
+          party: j.vendor?.vendorName ?? '',
+          item: [fmtEnum(j.process), j.roll?.rollNo && `roll ${j.roll.rollNo}`].filter(Boolean).join(', '),
+          line: null,
+          due: `${fmtNum(Math.max(0, Number(j.qty) - Number(j.receivedQty ?? 0)))} ${j.uom ?? ''} to come back`.trim(),
+        })),
+      ]);
+    });
+    return () => {
+      live = false;
+    };
+  }, [allVendors, vendorId]);
+
+  const byDoc = new Map((options ?? []).map((o) => [o.docNo, o]));
+  const poLines = picked.map((n) => byDoc.get(n)).filter((o) => o?.kind === 'PO');
+  const intoStock = gp.type === 'INWARD' && poLines.length > 0;
+  const qtyOf = (o) => received[o.docNo] ?? String(Number(o.pendingQty));
+  // Every row on screen, typed or imported; a row with neither a roll number
+  // nor a quantity is an unfilled "Add a roll" and is not sent.
+  const rowsOf = (o) => rolls[o.docNo] ?? [];
+  const rollsOf = (o) => rowsOf(o).filter((r) => String(r.rollNo).trim() || String(r.qty).trim());
+  const rollsOk = (o) =>
+    !rollsOf(o).length ||
+    (rollsOf(o).every((r) => Number(r.qty) > 0) &&
+      Math.abs(Number(rollsTotal(rollsOf(o))) - Number(qtyOf(o) || 0)) < 0.00005);
+
+  /** Replace a line's roll rows; the received quantity follows their total. */
+  function setRows(o, rows) {
+    setRolls((m) => ({ ...m, [o.docNo]: rows }));
+    const filled = rows.filter((r) => String(r.rollNo).trim() || String(r.qty).trim());
+    if (filled.length) {
+      setReceived((r) => ({ ...r, [o.docNo]: rollsTotal(filled.map((x) => ({ qty: Number(x.qty) || 0 }))) }));
+      setAcknowledge(false);
+    }
+  }
+  const ready =
+    picked.length > 0 &&
+    (!intoStock || poLines.every((o) => Number(qtyOf(o)) > 0 && rollsOk(o))) &&
+    (!needsAck || acknowledge);
+
+  function toggle(docNos, on) {
+    setPicked((ds) => (on ? [...ds, ...docNos.filter((n) => !ds.includes(n))] : ds.filter((x) => !docNos.includes(x))));
+  }
+
+  async function go() {
+    setBusy(true);
+    setError('');
+    try {
+      const [first, ...rest] = picked;
+      const res = await gpApi.allocate(gp.id, {
+        linkedDocNo: first,
+        alsoLinkedDocNos: rest,
+        received: intoStock
+          ? poLines.map((o) => ({
+              linkedDocNo: o.docNo,
+              qty: String(qtyOf(o)),
+              rolls: rollsOf(o).length
+                ? rollsOf(o).map((r) => ({
+                    rollNo: String(r.rollNo).trim() || null,
+                    qty: String(r.qty),
+                    shade: String(r.shade ?? '').trim() || undefined,
+                  }))
+                : undefined,
+            }))
+          : undefined,
+        acknowledgeToleranceBreach: acknowledge || undefined,
+      });
+      onDone(
+        res.receipt
+          ? `${gp.gatePassNo} allocated to ${picked.join(', ')} and taken into stock (${res.receipt.grnNo}).`
+          : `${gp.gatePassNo} allocated to ${picked.join(', ')}.`,
+      );
+    } catch (e) {
+      setError(e.message);
+      if (e?.details?.requiresAcknowledgement || /tolerance|over-receipt/i.test(e.message)) setNeedsAck(true);
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      title={`Allocate ${gp.gatePassNo}`}
+      onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn" disabled={busy} onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn btn-primary" disabled={busy || !ready} onClick={go}>
+            {busy ? 'Allocating…' : picked.length > 1 ? `Allocate ${picked.length} lines` : 'Allocate'}
+          </button>
+        </>
+      }
+    >
+      <div className="modal-body">
+        <Alert kind="error">{error}</Alert>
+        {needsAck && (
+          <Alert kind="warning">
+            <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
+              <input type="checkbox" checked={acknowledge} onChange={(e) => setAcknowledge(e.target.checked)} style={{ width: 18, height: 18 }} />
+              <span>I know this is over tolerance, and the goods are physically here.</span>
+            </label>
+          </Alert>
+        )}
+
+        <div className="fieldset-title" style={{ marginTop: 0 }}>
+          PO or job work <span style={{ color: 'var(--danger)' }}>*</span>
+        </div>
+        {options === null ? (
+          <Spinner label="Loading…" />
+        ) : (
+          <AllocationList options={options} picked={picked} onToggle={toggle} />
+        )}
+        {vendorId && (
+          <label className="row" style={{ gap: 6, fontSize: 12.5, marginTop: -6, marginBottom: 10 }}>
+            <input
+              type="checkbox"
+              checked={allVendors}
+              onChange={(e) => {
+                setAllVendors(e.target.checked);
+                setPicked([]);
+              }}
+            />
+            Show all vendors
+          </label>
+        )}
+        {options && options.length === 0 && (
+          <Alert kind="warning">
+            No approved PO or open job work is waiting for goods
+            {vendorId && !allVendors ? ' from this vendor' : ''}.
+          </Alert>
+        )}
+
+        {intoStock && (
+          <>
+            <div className="fieldset-title">Received</div>
+            {poLines.map((o) => (
+              <div key={o.docNo} style={{ marginTop: 6 }}>
+                <QtyStepper
+                  value={qtyOf(o)}
+                  onChange={(v) => {
+                    setReceived((r) => ({ ...r, [o.docNo]: v }));
+                    setAcknowledge(false);
+                  }}
+                  uom={o.uom}
+                  label={`${o.docNo}, ${o.item || '-'} (${fmtNum(o.pendingQty)} ${o.uom} due)`}
+                />
+                {o.fabric && (
+                  <div style={{ marginTop: 6 }}>
+                    {rowsOf(o).length > 0 && (
+                      <TableWrap>
+                        <table className="data">
+                          <thead>
+                            <tr><th>Roll no</th><th className="num">Qty</th><th>Shade</th><th /></tr>
+                          </thead>
+                          <tbody>
+                            {rowsOf(o).map((r) => {
+                              const setR = (patch) =>
+                                setRows(o, rowsOf(o).map((x) => (x.key === r.key ? { ...x, ...patch } : x)));
+                              return (
+                                <tr key={r.key}>
+                                  <td><TextInput aria-label="Roll no" placeholder="auto" value={r.rollNo} onChange={(e) => setR({ rollNo: e.target.value })} /></td>
+                                  <td><TextInput aria-label="Qty" type="number" min="0" step="any" value={r.qty} onChange={(e) => setR({ qty: e.target.value })} /></td>
+                                  <td style={{ minWidth: 160 }}><MasterSelect listCode="ColorCode" aria-label="Shade" value={r.shade} currentValue={r.shade} onChange={(e) => setR({ shade: e.target.value })} /></td>
+                                  <td className="actions">
+                                    <button type="button" className="btn btn-sm" onClick={() => setRows(o, rowsOf(o).filter((x) => x.key !== r.key))}>
+                                      Remove
+                                    </button>
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      </TableWrap>
+                    )}
+                    <span className="row" style={{ gap: 8, fontSize: 12.5 }}>
+                      <button type="button" className="btn btn-sm" onClick={() => setRows(o, [...rowsOf(o), blankRoll()])}>
+                        {rowsOf(o).length ? 'Add a roll' : 'Enter rolls'}
+                      </button>
+                      <RollImport
+                        onRolls={(rows) => setRows(o, [...rollsOf(o), ...rows.map((x) => ({ ...blankRoll(), ...x, qty: String(x.qty) }))])}
+                      />
+                      {rollsOf(o).length > 0 && (
+                        <span className={rollsOk(o) ? 'faint' : ''} style={rollsOk(o) ? undefined : { color: 'var(--danger)' }}>
+                          {rollsOf(o).length} roll(s), {fmtNum(rollsTotal(rollsOf(o).map((x) => ({ qty: Number(x.qty) || 0 }))))} {o.uom}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                )}
+              </div>
+            ))}
+          </>
+        )}
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * What a delivery can be allocated to, one block per PO: the PO, its vendor
+ * and its buyer once in the heading, then each line still to arrive with how
+ * much. Ticking the heading ticks every line of that PO.
+ */
+function AllocationList({ options, picked, onToggle }) {
+  const groups = [];
+  for (const o of options) {
+    const g = groups.find((x) => x.group === o.group);
+    if (g) g.items.push(o);
+    else groups.push({ group: o.group, party: o.party, items: [o] });
+  }
+  const row = { display: 'flex', alignItems: 'center', gap: 8, cursor: 'pointer', margin: 0 };
+  return (
+    <div className="card" style={{ maxHeight: 320, overflowY: 'auto', padding: '6px 12px', marginBottom: 12 }}>
+      {groups.map((g) => {
+        const docNos = g.items.map((i) => i.docNo);
+        const all = docNos.every((n) => picked.includes(n));
+        return (
+          <div key={g.group} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
+            <label style={{ ...row, fontWeight: 600, fontSize: 13.5 }}>
+              <input type="checkbox" checked={all} onChange={(e) => onToggle(docNos, e.target.checked)} />
+              <span>
+                {g.group}
+                {g.party && <span className="faint" style={{ fontWeight: 400 }}>, {g.party}</span>}
+              </span>
+            </label>
+            {g.items.map((i) => (
+              <label key={i.docNo} style={{ ...row, padding: '5px 0 0 24px', fontSize: 13, fontWeight: 400 }}>
+                <input type="checkbox" checked={picked.includes(i.docNo)} onChange={(e) => onToggle([i.docNo], e.target.checked)} />
+                <span style={{ flex: 1 }}>
+                  {i.item || '-'}
+                  {i.line && <span className="faint code" style={{ marginLeft: 6, fontSize: 11.5 }}>{i.line}</span>}
+                </span>
+                <span className="faint" style={{ whiteSpace: 'nowrap' }}>{i.due}</span>
+              </label>
+            ))}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 /** The count at the gate. The variation follows from it, on the server. */
 function ClearDialog({ gatePass, onCancel, onDone }) {
   const [receivedQty, setReceivedQty] = useState(String(gatePass.qty));
+  // Further lines of the same delivery, each counted on its own.
+  const extras = gatePass.lines.slice(1);
+  const [counts, setCounts] = useState(() => Object.fromEntries(extras.map((l) => [l.lineNo, String(l.qty)])));
   const [remarks, setRemarks] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -439,13 +651,16 @@ function ClearDialog({ gatePass, onCancel, onDone }) {
     try {
       const cleared = await gpApi.clear(gatePass.id, {
         receivedQty: String(receivedQty),
+        lines: extras.length ? extras.map((l) => ({ lineNo: l.lineNo, receivedQty: String(counts[l.lineNo]) })) : undefined,
         remarks: remarks || undefined,
       });
       onDone(
-        `${gatePass.gatePassNo} cleared at ${fmtNum(cleared.receivedQty)} ${gatePass.uom}` +
-          (cleared.variationDirection !== 'EXACT'
-            ? ` — ${cleared.variationPctDisplay}% ${cleared.variationDirection.toLowerCase()}.`
-            : '.'),
+        extras.length
+          ? `${gatePass.gatePassNo} cleared.`
+          : `${gatePass.gatePassNo} cleared at ${fmtNum(cleared.receivedQty)} ${gatePass.uom}` +
+              (cleared.variationDirection !== 'EXACT'
+                ? `, ${cleared.variationPctDisplay}% ${cleared.variationDirection.toLowerCase()}.`
+                : '.'),
       );
     } catch (e) {
       setError(e.message);
@@ -467,29 +682,58 @@ function ClearDialog({ gatePass, onCancel, onDone }) {
             type="button"
             className="btn btn-primary"
             onClick={go}
-            disabled={busy || receivedQty === '' || Number(receivedQty) < 0}
+            disabled={
+              busy ||
+              [receivedQty, ...extras.map((l) => counts[l.lineNo])].some((q) => q === '' || Number(q) < 0)
+            }
           >
-            {busy ? 'Clearing...' : 'Clear the pass'}
+            {busy ? 'Clearing…' : 'Clear the pass'}
           </button>
         </>
       }
     >
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
-        <p style={{ marginTop: 0 }}>
-          The document says <strong>{fmtNum(gatePass.qty)} {gatePass.uom}</strong>. Enter what was
-          actually counted; the variation is worked out from the two.
-        </p>
-        <QtyStepper
-          value={receivedQty}
-          onChange={setReceivedQty}
-          uom={gatePass.uom}
-          label="Received Qty"
-          max={gatePass.qty}
-        />
-        <Field label="Remarks" className="span-2">
-          <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        {extras.length === 0 ? (
+          <>
+            <p style={{ marginTop: 0 }}>
+              The document says <strong>{fmtNum(gatePass.qty)} {gatePass.uom}</strong>. Enter what was
+              actually counted; the variation is worked out from the two.
+            </p>
+            <QtyStepper
+              value={receivedQty}
+              onChange={setReceivedQty}
+              uom={gatePass.uom}
+              label="Received Qty"
+              max={gatePass.qty}
+            />
+          </>
+        ) : (
+          <>
+            <QtyStepper
+              value={receivedQty}
+              onChange={setReceivedQty}
+              uom={gatePass.uom}
+              label={`${gatePass.item} (${fmtNum(gatePass.qty)} ${gatePass.uom})`}
+              max={gatePass.qty}
+            />
+            {extras.map((l) => (
+              <QtyStepper
+                key={l.lineNo}
+                value={counts[l.lineNo]}
+                onChange={(v) => setCounts((c) => ({ ...c, [l.lineNo]: v }))}
+                uom={l.uom}
+                label={`${l.item} (${fmtNum(l.qty)} ${l.uom})`}
+                max={l.qty}
+              />
+            ))}
+          </>
+        )}
+        <CollapsibleField className="span-2">
+          <Field label="Remarks">
+            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
       </div>
     </Modal>
   );
@@ -528,7 +772,7 @@ function ReopenDialog({ gatePass, onCancel, onDone }) {
             onClick={go}
             disabled={busy || reason.trim().length < 3}
           >
-            {busy ? 'Working...' : 'Reopen'}
+            {busy ? 'Working…' : 'Reopen'}
           </button>
         </>
       }

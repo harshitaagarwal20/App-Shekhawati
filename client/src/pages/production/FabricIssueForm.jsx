@@ -7,15 +7,30 @@
  *
  * A storeman standing at a rack, one hand on a roll. Four taps and a number:
  *
- *   1  pick the roll        — scanned, or tapped from a list that already shows
- *                             the fabric, the colour and the balance
+ *   1  pick the roll(s)     — scanned, or tapped from a list that already shows
+ *                             the fabric, the colour and the balance. Tap more
+ *                             than one to issue several rolls at once.
  *   2  pick the order       — a short list, not a search
  *   3  pick the purpose     — big buttons, because purpose routes the roll
- *   4  type the quantity    — one numeric field, with a Max button
+ *   4  type the quantity    — one numeric field per roll, with a Max button
  *
  * Everything else - the fabric name, the colour, the UOM, the style - is copied
  * from the roll and the order. Nothing is transcribed.
  *
+ * ---------------------------------------------------------------------------
+ *  SEVERAL ROLLS AT ONCE
+ *
+ *  The store sends three or four rolls to the cutting floor at a time. Picked
+ *  together, they share the order, purpose, job worker and issuer, and post in
+ *  ONE transaction under a batch number (FIB-0001): each roll becomes its own
+ *  issue, and either all of them post or none do. One roll posts exactly as it
+ *  always did.
+ * ---------------------------------------------------------------------------
+ *  NO CUTTING CHALLAN
+ *
+ *  Fabric for the cutting floor used to be drawn against an approved Cutting
+ *  Challan line. The office does not raise challans, so Cutting is an ordinary
+ *  purpose here again and the issue quotes nothing but the order.
  * ---------------------------------------------------------------------------
  *  REQUESTED QUANTITY ≤ AVAILABLE STOCK, CHECKED BY THE SERVER
  *
@@ -30,15 +45,15 @@
  * ---------------------------------------------------------------------------
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  cuttingChallans as ccApi,
   employees as employeesApi,
   fabricIssues as fiApi,
   orders as ordersApi,
   vendors as vendorsApi,
 } from '../../services/erp.js';
+import { inDepartment } from '../../utils/employees.js';
 import {
   BigButton,
   ConfirmSheet,
@@ -46,10 +61,14 @@ import {
   PickerCard,
   PickerList,
   QtyStepper,
+  FloorStep,
 } from '../../components/mobile.jsx';
-import { Field, PageHeader, TextArea } from '../../components/ui.jsx';
-import { fmtEnum, fmtNum, todayInput } from '../../utils/format.js';
+import { CollapsibleField, Field, PageHeader, RecordSelect, TextArea, TextInput } from '../../components/ui.jsx';
+import { fmtEnum, fmtNum, fmtVendor, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
+import { useDraft, useKeepDraft, useRemountKey } from '../../hooks/useDraft.js';
+
+const employeeLabel = (e) => `${e.empName} (${e.empId})`;
 
 /**
  * The purposes, as big buttons.
@@ -76,8 +95,27 @@ const PURPOSES = [
   { value: 'RETURN', label: 'Return', hint: 'back to the store' },
 ];
 
+/**
+ * Whose staff receive the fabric, by purpose - the Employee master's
+ * Department. Dyeing goes out to a job worker and a return comes back to the
+ * store, so neither narrows the list.
+ */
+const PURPOSE_DEPARTMENT = { CUTTING: 'Cutting', STITCHING: 'Stitching', PRINTING: 'Printing' };
+
+/** The server's batch limit - see MAX_BATCH_ROLLS in fabricIssue.service.js. */
+const MAX_ROLLS = 30;
+
+/** Remounted blank when its draft is discarded - see useDraft. */
 export default function FabricIssueForm() {
+  const [round, remount] = useRemountKey();
+  return <FabricIssueFields key={round} onDiscardDraft={remount} />;
+}
+
+function FabricIssueFields({ onDiscardDraft }) {
   const navigate = useNavigate();
+
+  const draft = useDraft('fabric-issue.new', { onDiscard: onDiscardDraft });
+  const d = draft.initial ?? {};
 
   const [rolls, setRolls] = useState([]);
   const [rollsLoading, setRollsLoading] = useState(true);
@@ -85,65 +123,67 @@ export default function FabricIssueForm() {
   const [employees, setEmployees] = useState([]);
   const [vendors, setVendors] = useState([]);
 
-  const [rollId, setRollId] = useState('');
-  const [orderId, setOrderId] = useState('');
-  const [purpose, setPurpose] = useState('');
-  const [qty, setQty] = useState('');
-  const [vendorId, setVendorId] = useState('');
-  const [employeeId, setEmployeeId] = useState('');
-  const [issuedByName, setIssuedByName] = useState('');
-  const [remarks, setRemarks] = useState('');
-  // Only asked for when the roll's shade or dye lot differs from the one the
-  // cutting line was started on. See domain/shade.js on the server.
-  const [shadeMixReason, setShadeMixReason] = useState('');
-
-  /**
-   * C5 - THE CUTTING CHALLAN LINE THIS ISSUE FULFILS.
-   *
-   * Required for anything going to the cutting floor. NOT required for a job
-   * worker (a dyeing issue is authorised by its Job Work order) and not for a
-   * return, which fulfils no requirement.
-   *
-   * The options come from `issuableLines`, which returns only approved challans
-   * with something still outstanding - so the picker cannot offer a line the
-   * posting would refuse.
-   */
-  const [challanLines, setChallanLines] = useState([]);
-  const [challanLineId, setChallanLineId] = useState('');
-
-  /**
-   * C5 - the cutting floor draws against a challan; a job worker does not.
-   *
-   * STITCHING is not tested for. A stitching unit never receives FABRIC - it
-   * receives cut panels, which leave on a Cutting Issue, a different document
-   * with its own challan. Fabric goes to cutting, dyeing or printing, and
-   * comes back on a return.
-   *
-   * Declared HERE, beside the state it derives from, rather than further down
-   * with the other derived values: the effect that loads the challan lines
-   * reads it, and a `const` referenced above its own declaration is a temporal
-   * dead zone error that blanks the whole screen at runtime.
-   */
-  const needsChallanLine = purpose === 'CUTTING';
+  // The rolls being issued, in the order they were picked - which is the
+  // order they post in, and so the order the shade check judges them in.
+  const [rollIds, setRollIds] = useState(d.rollIds ?? []);
+  // Quantity per roll, keyed by roll id.
+  const [qtys, setQtys] = useState(d.qtys ?? {});
+  const [orderId, setOrderId] = useState(d.orderId ?? '');
+  const [purpose, setPurpose] = useState(d.purpose ?? '');
+  const [vendorId, setVendorId] = useState(d.vendorId ?? '');
+  const [employeeId, setEmployeeId] = useState(d.employeeId ?? '');
+  const [issuedByName, setIssuedByName] = useState(d.issuedByName ?? '');
+  // Who the fabric is handed to - printed on the challan as the receiver.
+  const [issuedToId, setIssuedToId] = useState(d.issuedToId ?? '');
+  const [issuedToName, setIssuedToName] = useState(d.issuedToName ?? '');
+  const [remarks, setRemarks] = useState(d.remarks ?? '');
 
   /*
    * Which step is open. Derived would be wrong: after choosing a roll the flow
    * should move on by itself, but somebody reopening step 1 to change the roll
    * must stay there rather than be thrown forward again by their own answer.
    */
-  const [step, setStep] = useState(1);
+  const [step, setStep] = useState(d.step ?? 1);
 
-  const [preview, setPreview] = useState(null);
+  // One preview per roll, keyed by roll id.
+  const [previews, setPreviews] = useState({});
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
+  useKeepDraft(draft, {
+    rollIds, qtys, orderId, purpose, vendorId, employeeId, issuedByName,
+    issuedToId, issuedToName, remarks, step,
+  });
+
+  /*
+   * The rolls are fetched for the order, so each says whether it was bought
+   * for it - the "other order" badge, and the suggestion's first preference.
+   * The list itself is never narrowed to the order.
+   */
   useEffect(() => {
+    let live = true;
     fiApi
-      .rolls()
-      .then(setRolls)
+      .rolls(orderId ? { orderId } : undefined)
+      .then((r) => live && setRolls(r))
       .catch(loadFailed(setRolls, 'rolls'))
-      .finally(() => setRollsLoading(false));
+      .finally(() => live && setRollsLoading(false));
+    return () => {
+      live = false;
+    };
+  }, [orderId]);
+
+  // A restored draft can name a roll that has since been issued in full or
+  // held; once the list is in, only rolls still on it stay picked.
+  const pruned = useRef(!draft.restored);
+  useEffect(() => {
+    if (pruned.current || rollsLoading) return;
+    pruned.current = true;
+    const live = new Set(rolls.map((r) => r.id));
+    setRollIds((ids) => ids.filter((id) => live.has(id)));
+  }, [rolls, rollsLoading]);
+
+  useEffect(() => {
     ordersApi.options().then(setOrders).catch(loadFailed(setOrders, 'orders'));
     employeesApi.options().then(setEmployees).catch(loadFailed(setEmployees, 'employees'));
   }, []);
@@ -161,71 +201,112 @@ export default function FabricIssueForm() {
       .catch(loadFailed(setVendors, 'vendors'));
   }, [purpose]);
 
-  /** "Can I issue this much off this roll?" — answered by the server. */
+  // A new purpose can leave the chosen receiver outside its department.
+  useEffect(() => {
+    if (!issuedToId || !employees.length) return;
+    const allowed = inDepartment(employees, PURPOSE_DEPARTMENT[purpose]);
+    if (!allowed.some((e) => e.id === issuedToId)) setIssuedToId('');
+  }, [purpose, employees, issuedToId]);
+
+  /** Tapping a roll adds it to the issue, or takes it back off. */
+  function toggleRoll(id) {
+    setRollIds((ids) => {
+      if (ids.includes(id)) return ids.filter((x) => x !== id);
+      if (ids.length >= MAX_ROLLS) return ids;
+      return [...ids, id];
+    });
+    setQtys(({ [id]: _dropped, ...rest }) => rest);
+  }
+
+  /** A scan only ever adds - scanning the same label twice must not undo it. */
+  function addRoll(id) {
+    setRollIds((ids) => (ids.includes(id) || ids.length >= MAX_ROLLS ? ids : [...ids, id]));
+  }
+
+  /**
+   * "Can I issue this much off each roll?" — answered by the server.
+   *
+   * Each roll is told which rolls of the batch post ahead of it, so the shade
+   * verdict is the one the posting will reach.
+   */
   const runPreview = useCallback(async () => {
-    if (!rollId) {
-      setPreview(null);
+    if (!rollIds.length) {
+      setPreviews({});
       return;
     }
     try {
-      setPreview(
-        await fiApi.preview({
-          rollId,
-          fabricQtyIssued: qty === '' ? undefined : String(qty),
-          purpose: purpose || undefined,
-          cuttingChallanLineId: needsChallanLine && challanLineId ? challanLineId : undefined,
-        }),
+      const results = await Promise.all(
+        rollIds.map((id, i) =>
+          fiApi.preview({
+            rollId: id,
+            fabricQtyIssued: qtys[id] === undefined || qtys[id] === '' ? undefined : String(qtys[id]),
+            purpose: purpose || undefined,
+            batchRollIds: i > 0 ? rollIds.slice(0, i) : undefined,
+          }),
+        ),
       );
+      setPreviews(Object.fromEntries(rollIds.map((id, i) => [id, results[i]])));
     } catch (e) {
-      setPreview(null);
+      setPreviews({});
       setError(e.message);
     }
-  }, [rollId, qty, purpose, needsChallanLine, challanLineId]);
+  }, [rollIds, qtys, purpose]);
 
   useEffect(() => {
     const id = setTimeout(runPreview, 250);
     return () => clearTimeout(id);
   }, [runPreview]);
 
-  /**
-   * C5 - the challan lines this issue could fulfil.
-   *
-   * Reloaded whenever the order changes, and cleared when the purpose stops
-   * needing one - otherwise switching from Cutting to Dyeing would leave a
-   * stale line id attached to a job-work issue.
-   */
-  useEffect(() => {
-    if (!needsChallanLine || !orderId) {
-      setChallanLines([]);
-      setChallanLineId('');
-      return;
-    }
-    ccApi
-      .issuableLines({ orderId })
-      .then((r) => setChallanLines(r?.rows ?? []))
-      .catch(loadFailed(setChallanLines, 'challan lines'));
-  }, [needsChallanLine, orderId]);
+  const many = rollIds.length > 1;
+  const picked = rollIds.map((id) => rolls.find((r) => r.id === id)).filter(Boolean);
+  const order = orders.find((o) => o.id === orderId);
+  const firstPreview = previews[rollIds[0]];
+  const needsVendor = firstPreview?.needsJobWorker;
+  const uoms = [...new Set(picked.map((r) => r.uom))];
+  const uomLabel = uoms.length === 1 ? uoms[0] : '';
+  const totalQty = rollIds.reduce((sum, id) => sum + Number(qtys[id] || 0), 0);
+  const totalBalance = picked.reduce((sum, r) => sum + Number(r.balanceQty || 0), 0);
+  const issuedToOptions = inDepartment(employees, PURPOSE_DEPARTMENT[purpose]);
+  const issuedTo = issuedToId
+    ? employees.find((e) => e.id === issuedToId)?.empName ?? ''
+    : issuedToName.trim();
+  // A hand-over inside the factory has a person on the other end; a return
+  // or a job worker's despatch may not.
+  const needsIssuedTo = purpose === 'CUTTING' || purpose === 'STITCHING';
 
   async function post() {
     setBusy(true);
     setError('');
+    const shared = {
+      issueDate: todayInput(),
+      purpose,
+      orderId,
+      vendorId: vendorId || null,
+      issuedByEmployeeId: employeeId || null,
+      issuedByName: issuedByName || null,
+      issuedToName: issuedTo || null,
+      remarks: remarks || null,
+    };
     try {
-      const saved = await fiApi.create({
-        issueDate: todayInput(),
-        rollId,
-        purpose,
-        orderId,
-        // C5 - sent only where a challan actually governs the issue.
-        cuttingChallanLineId: needsChallanLine ? challanLineId : undefined,
-        vendorId: vendorId || null,
-        issuedByEmployeeId: employeeId || null,
-        issuedByName: issuedByName || null,
-        fabricQtyIssued: String(qty),
-        shadeMixReason: shadeMix ? shadeMixReason.trim() : undefined,
-        remarks: remarks || null,
-      });
+      let firstId;
+      if (many) {
+        const batch = await fiApi.createBatch({
+          ...shared,
+          rolls: rollIds.map((id) => ({ rollId: id, fabricQtyIssued: String(qtys[id]) })),
+        });
+        firstId = batch.issues[0].id;
+      } else {
+        const saved = await fiApi.create({
+          ...shared,
+          rollId: rollIds[0],
+          fabricQtyIssued: String(qtys[rollIds[0]]),
+        });
+        firstId = saved.id;
+      }
       setConfirming(false);
-      navigate(`/fabric-issues/${saved.id}`);
+      draft.clear();
+      // A batch opens on its first issue, which lists the rest and prints them all.
+      navigate(`/fabric-issues/${firstId}`);
     } catch (e) {
       setError(e.message);
       setBusy(false);
@@ -233,44 +314,57 @@ export default function FabricIssueForm() {
     }
   }
 
-  const roll = preview?.roll;
-  const order = orders.find((o) => o.id === orderId);
-  const availability = preview?.availability;
-  const needsVendor = preview?.needsJobWorker;
-
   /*
    * Step 3 is done when the purpose AND anything the purpose drags in with it
-   * are answered - a cutting issue needs its challan line, a job work issue
-   * needs the unit it is going to. Without this the Continue button would let
-   * somebody past a half-answered step and fail at the very end instead.
+   * are answered - a job work issue needs the unit it is going to. Without
+   * this the Continue button would let somebody past a half-answered step and
+   * fail at the very end instead.
    */
-  // The shade verdict for this roll against the chosen cutting line.
-  const shadeMix = needsChallanLine && preview?.shade && !preview.shade.ok;
-  const shadeReasonOk = !shadeMix || shadeMixReason.trim().length >= 10;
+  const stepThreeDone = Boolean(purpose) && (!needsVendor || Boolean(vendorId));
 
-  const stepThreeDone =
-    shadeReasonOk &&
-    Boolean(purpose) &&
-    (!needsChallanLine || Boolean(challanLineId)) &&
-    (!needsVendor || Boolean(vendorId));
+  const short = rollIds.filter((id) => previews[id]?.availability && !previews[id].availability.permitted);
+  const allQtys = rollIds.length > 0 && rollIds.every((id) => Number(qtys[id]) > 0);
+  const allPermitted = rollIds.every((id) => previews[id]?.availability?.permitted);
 
   const ready =
-    Boolean(rollId && orderId && purpose) &&
-    Number(qty) > 0 &&
-    availability?.permitted &&
+    rollIds.length > 0 &&
+    Boolean(orderId && purpose) &&
+    allQtys &&
+    allPermitted &&
     (!needsVendor || vendorId) &&
-    (!needsChallanLine || challanLineId) &&
-    shadeReasonOk &&
-    (employeeId || issuedByName.trim());
+    (employeeId || issuedByName.trim()) &&
+    (!needsIssuedTo || Boolean(issuedTo));
+
+  /** Why a roll's quantity cannot be issued, in the storeman's terms. */
+  const shortMessage = (availability) =>
+    !availability.withinRoll
+      ? `Roll ${availability.rollNo} only has ${fmtNum(availability.rollBalance)} ${availability.uom} left.`
+      : `Only ${fmtNum(availability.ledgerAvailable)} ${availability.uom} of this fabric is in stock at ${availability.location}.`;
+
+  const rollSummary = !picked.length
+    ? ''
+    : many
+      ? `${picked.length} rolls, ${picked.map((r) => r.rollNo).join(', ')}, ${fmtNum(totalBalance)} ${uomLabel} on them`
+      : `${picked[0].rollNo}, ${[picked[0].fabricName, picked[0].colorCode].filter(Boolean).join(', ')}, ${fmtNum(picked[0].balanceQty)} ${picked[0].uom} left`;
+
+  const purposeLabel = PURPOSES.find((p) => p.value === purpose)?.label;
+  const vendorName = vendors.find((v) => v.id === vendorId)?.vendorName;
 
   return (
     <div className="floor-page">
       <PageHeader
         title="Issue Fabric"
         actions={
-          <button type="button" className="btn" onClick={() => navigate('/fabric-issues')}>
-            All issues
-          </button>
+          <>
+            {draft.restored && (
+              <button type="button" className="btn btn-ghost" onClick={draft.discard}>
+                Discard draft
+              </button>
+            )}
+            <button type="button" className="btn" onClick={() => navigate('/fabric-issues')}>
+              All issues
+            </button>
+          </>
         }
       />
 
@@ -280,45 +374,37 @@ export default function FabricIssueForm() {
         </FloorAlert>
       )}
 
-      {/* --- 1. The roll --------------------------------------------------- */}
-      <Step
+      {/* --- 1. The roll(s) ------------------------------------------------ */}
+      <FloorStep
         index={1}
-        title="Which roll"
+        title="Which rolls"
         open={step === 1}
-        done={Boolean(rollId)}
+        done={rollIds.length > 0}
         onReopen={() => setStep(1)}
-        summary={
-          roll
-            ? `${roll.rollNo} · ${[roll.fabricName, roll.colorCode].filter(Boolean).join(' · ')} · ${fmtNum(roll.balanceQty)} ${roll.uom} left`
-            : ''
-        }
+        summary={rollSummary}
       >
       <PickerList
         items={rolls}
         loading={rollsLoading}
-        selectedId={rollId}
-        onSelect={(id) => {
-          setRollId(id);
-          setQty('');
-          setStep(2);
-        }}
-        searchPlaceholder="Scan or search a roll number, colour or fabric..."
+        onSelect={addRoll}
+        searchPlaceholder="Scan or search a roll number, color or fabric…"
         searchKeys={['rollNo', 'fabricName', 'colorCode', 'gsm', 'orderNo', 'poId']}
         emptyMessage="No rolls with any balance left."
-        render={(r, { selected, select }) => (
+        render={(r) => (
           <PickerCard
-            selected={selected}
-            onSelect={select}
+            selected={rollIds.includes(r.id)}
+            onSelect={() => toggleRoll(r.id)}
             title={r.rollNo}
             badge={r.forThisOrder === false && orderId ? 'other order' : undefined}
-            subtitle={[r.fabricName, r.colorCode, r.gsm].filter(Boolean).join(' · ')}
+            subtitle={[r.fabricName, r.colorCode, r.gsm].filter(Boolean).join(', ')}
             meta={[
               fmtEnum(r.stage),
               r.location,
               r.orderNo ? `for ${r.orderNo}` : null,
+              r.shade ? `shade ${r.shade}` : null,
             ]
               .filter(Boolean)
-              .join(' · ')}
+              .join(', ')}
             right={
               <>
                 {fmtNum(r.balanceQty)}
@@ -330,16 +416,28 @@ export default function FabricIssueForm() {
           />
         )}
       />
-      </Step>
+      {/* Tapping no longer moves on by itself: a second and third roll are
+          picked from the same list, so the storeman says when they are done. */}
+      {rollIds.length > 0 && (
+        <div className="floor-actions">
+          <BigButton onClick={() => setStep(2)}>
+            Continue with {rollIds.length} roll{many ? 's' : ''}
+          </BigButton>
+        </div>
+      )}
+      {rollIds.length >= MAX_ROLLS && (
+        <FloorAlert kind="info">{MAX_ROLLS} rolls is the most one issue can carry.</FloorAlert>
+      )}
+      </FloorStep>
 
       {/* --- 2. The order -------------------------------------------------- */}
-      <Step
+      <FloorStep
         index={2}
         title="Which order"
         open={step === 2}
         done={Boolean(orderId)}
         onReopen={() => setStep(2)}
-        summary={order ? `${order.orderNo} · ${order.buyer?.buyerName ?? ''}` : ''}
+        summary={order ? `${order.orderNo}, ${order.buyer?.buyerName ?? ''}` : ''}
       >
           <PickerList
             items={orders}
@@ -348,7 +446,7 @@ export default function FabricIssueForm() {
               setOrderId(id);
               setStep(3);
             }}
-            searchPlaceholder="Search an order number or style..."
+            searchPlaceholder="Search an order number or style…"
             searchKeys={['orderNo']}
             emptyMessage="No open orders."
             render={(o, { selected, select }) => (
@@ -356,7 +454,7 @@ export default function FabricIssueForm() {
                 selected={selected}
                 onSelect={select}
                 title={o.orderNo}
-                subtitle={`${o.buyer?.buyerName ?? ''} · ${o.style?.styleNo ?? ''}`}
+                subtitle={`${o.buyer?.buyerName ?? ''}, ${o.style?.styleNo ?? ''}`}
                 meta={o.style?.styleDescription}
                 right={
                   <>
@@ -369,16 +467,16 @@ export default function FabricIssueForm() {
               />
             )}
           />
-      </Step>
+      </FloorStep>
 
       {/* --- 3. The purpose ------------------------------------------------ */}
-      <Step
+      <FloorStep
         index={3}
         title="What for"
         open={step === 3}
         done={Boolean(purpose)}
         onReopen={() => setStep(3)}
-        summary={PURPOSES.find((p) => p.value === purpose)?.label ?? ''}
+        summary={purposeLabel ?? ''}
       >
           <div className="picker-scroll" style={{ maxHeight: 'none' }}>
             {PURPOSES.map((p) => (
@@ -392,57 +490,15 @@ export default function FabricIssueForm() {
             ))}
           </div>
 
-          {preview?.willMoveTo && purpose && (
-            <FloorAlert kind="info">
-              After this issue the roll will be at <strong>{preview.willMoveTo}</strong>, at stage{' '}
-              <strong>{fmtEnum(preview.willBecomeStage)}</strong>.
-            </FloorAlert>
-          )}
-
-          {needsChallanLine && (
-            <Field
-              label="Cutting challan line"
-              required
-              hint={
-                challanLines.length
-                  ? 'The approved requirement this issue fulfils.'
-                  : 'No approved challan has anything outstanding for this order. Raise one first.'
-              }
-            >
-              <select value={challanLineId} onChange={(e) => setChallanLineId(e.target.value)}>
-                <option value="">Choose the requirement...</option>
-                {challanLines.map((l) => (
-                  <option key={l.id} value={l.id}>
-                    {l.label}
-                  </option>
-                ))}
-              </select>
-            </Field>
-          )}
-
-          {shadeMix && (
-            <FloorAlert kind="error" title="Different shade or dye lot">
-              {preview.shade.message}
-              <Field label="Reason for mixing" required hint="At least 10 characters. Stored on the issue.">
-                <TextArea
-                  rows={2}
-                  value={shadeMixReason}
-                  onChange={(e) => setShadeMixReason(e.target.value)}
-                />
-              </Field>
-            </FloorAlert>
-          )}
-
           {needsVendor && (
             <Field label="Job worker" required hint="The fabric is leaving the factory.">
-              <select value={vendorId} onChange={(e) => setVendorId(e.target.value)}>
-                <option value="">Choose the {purpose.toLowerCase()} unit...</option>
-                {vendors.map((v) => (
-                  <option key={v.id} value={v.id}>
-                    {v.vendorName}
-                  </option>
-                ))}
-              </select>
+              <RecordSelect
+                options={vendors}
+                getLabel={fmtVendor}
+                placeholder={`Choose the ${purpose.toLowerCase()} unit…`}
+                value={vendorId}
+                onChange={(e) => setVendorId(e.target.value)}
+              />
             </Field>
           )}
 
@@ -455,63 +511,116 @@ export default function FabricIssueForm() {
               </BigButton>
             </div>
           )}
-      </Step>
+      </FloorStep>
 
       {/* --- 4. The quantity ----------------------------------------------- */}
-      <Step
+      <FloorStep
         index={4}
         title="How much"
         open={step === 4}
-        done={Boolean(qty) && Number(qty) > 0}
+        done={allQtys}
         onReopen={() => setStep(4)}
-        summary={qty ? `${fmtNum(qty)} ${roll?.uom ?? ''}` : ''}
+        summary={allQtys ? `${fmtNum(totalQty)} ${uomLabel}${many ? ` off ${rollIds.length} rolls` : ''}` : ''}
       >
-          <QtyStepper
-            value={qty}
-            onChange={setQty}
-            uom={roll?.uom}
-            label="Fabric Qty Issued"
-            available={availability?.maxIssuable}
-            max={availability?.maxIssuable}
-            error={
-              availability && !availability.permitted
-                ? !availability.withinRoll
-                  ? `Roll ${availability.rollNo} only has ${availability.rollBalance} ${availability.uom} left.`
-                  : `Only ${availability.ledgerAvailable} ${availability.uom} of this fabric is in stock at ${availability.location}.`
-                : undefined
-            }
-          />
+          {/* The commonest batch is "all of each roll" - one tap for that. */}
+          {many && (
+            <div className="floor-actions">
+              <BigButton
+                kind="ghost"
+                onClick={() =>
+                  setQtys(
+                    Object.fromEntries(
+                      rollIds.map((id) => [id, String(previews[id]?.availability?.maxIssuable ?? qtys[id] ?? '')]),
+                    ),
+                  )
+                }
+              >
+                Max on every roll
+              </BigButton>
+            </div>
+          )}
 
-          {availability && !availability.permitted && (
+          <div className={many ? 'floor-pair' : undefined}>
+          {rollIds.map((id) => {
+            const availability = previews[id]?.availability;
+            const r = picked.find((x) => x.id === id);
+            return (
+              <QtyStepper
+                key={id}
+                id={`qty-${id}`}
+                value={qtys[id] ?? ''}
+                onChange={(v) => setQtys((q) => ({ ...q, [id]: v }))}
+                uom={r?.uom}
+                label={many ? `Roll ${r?.rollNo ?? ''}` : 'Fabric Qty Issued'}
+                compact={many}
+                available={availability?.maxIssuable}
+                max={availability?.maxIssuable}
+                error={availability && !availability.permitted ? shortMessage(availability) : undefined}
+              />
+            );
+          })}
+          </div>
+
+          {short.length > 0 && (
             <FloorAlert kind="error" title="Not enough stock">
-              Short by{' '}
-              {!availability.withinRoll ? availability.rollShort : availability.ledgerShort}{' '}
-              {availability.uom}. The server checks the roll's own balance and the stock ledger, and
-              this fails on{' '}
-              {!availability.withinRoll ? 'the roll' : 'the ledger'}.
+              {short.map((id) => {
+                const a = previews[id].availability;
+                return (
+                  <div key={id}>
+                    Roll {a.rollNo}: short by {fmtNum(!a.withinRoll ? a.rollShort : a.ledgerShort)} {a.uom}, on{' '}
+                    {!a.withinRoll ? 'the roll' : 'the ledger'}.
+                  </div>
+                );
+              })}
             </FloorAlert>
           )}
 
+          {many && allQtys && (
+            <div className="muted" style={{ textAlign: 'right' }}>
+              Total <strong>{fmtNum(totalQty)}</strong> {uomLabel}
+            </div>
+          )}
+
+          <div className="floor-pair">
           <Field label="Issued by" required>
-            <select
+            <RecordSelect
+              options={employees}
+              getLabel={employeeLabel}
+              placeholder="Choose the person issuing…"
               value={employeeId}
               onChange={(e) => {
                 setEmployeeId(e.target.value);
                 setIssuedByName('');
               }}
-            >
-              <option value="">Choose the person issuing...</option>
-              {employees.map((e) => (
-                <option key={e.id} value={e.id}>
-                  {e.empName} ({e.empId})
-                </option>
-              ))}
-            </select>
+            />
           </Field>
 
-          <Field label="Remarks">
-            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          <Field label="Issued to" required={needsIssuedTo} hint="The person receiving the fabric.">
+            <RecordSelect
+              options={issuedToOptions}
+              getLabel={employeeLabel}
+              placeholder="Choose who receives it…"
+              value={issuedToId}
+              onChange={(e) => {
+                setIssuedToId(e.target.value);
+                setIssuedToName('');
+              }}
+            />
           </Field>
+          <Field label="…or type a name" hint="If they are not on the employee list.">
+            <TextInput
+              value={issuedToName}
+              disabled={Boolean(issuedToId)}
+              onChange={(e) => setIssuedToName(e.target.value)}
+            />
+          </Field>
+
+          <CollapsibleField>
+            <Field label="Remarks">
+              <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+            </Field>
+          </CollapsibleField>
+          </div>
 
           <div className="floor-actions">
             <BigButton kind="ghost" onClick={() => navigate('/fabric-issues')}>
@@ -521,30 +630,51 @@ export default function FabricIssueForm() {
               Issue fabric
             </BigButton>
           </div>
-      </Step>
+      </FloorStep>
 
       {/* --- 5. Confirm. The fabric leaves the rack. ----------------------- */}
       <ConfirmSheet
         open={confirming}
-        title="Issue this fabric?"
+        title={many ? `Issue these ${rollIds.length} rolls?` : 'Issue this fabric?'}
         summary={
-          `${fmtNum(qty)} ${roll?.uom ?? ''} off roll ${roll?.rollNo ?? ''} for ` +
-          `${purpose.toLowerCase()}, against ${orders.find((o) => o.id === orderId)?.orderNo ?? ''}.`
+          many
+            ? `${fmtNum(totalQty)} ${uomLabel} off ${rollIds.length} rolls for ${purpose.toLowerCase()}, ` +
+              `against ${order?.orderNo ?? ''}. All of them post together, or none do.`
+            : `${fmtNum(totalQty)} ${picked[0]?.uom ?? ''} off roll ${picked[0]?.rollNo ?? ''} for ` +
+              `${purpose.toLowerCase()}, against ${order?.orderNo ?? ''}.`
         }
-        lines={[
-          { label: 'Roll', value: roll?.rollNo },
-          { label: 'Fabric', value: [roll?.fabricName, roll?.colorCode].filter(Boolean).join(' · ') },
-          { label: 'Quantity', value: `${fmtNum(qty)} ${roll?.uom ?? ''}` },
-          {
-            label: 'Left on the roll',
-            value: `${fmtNum(Number(roll?.balanceQty ?? 0) - Number(qty || 0))} ${roll?.uom ?? ''}`,
-          },
-          { label: 'Purpose', value: PURPOSES.find((p) => p.value === purpose)?.label },
-          ...(vendorId
-            ? [{ label: 'Going to', value: vendors.find((v) => v.id === vendorId)?.vendorName }]
-            : []),
-        ]}
-        warning="This writes a stock ledger OUT in the same transaction. The fabric leaves the store."
+        lines={
+          many
+            ? [
+                ...picked.map((r) => ({
+                  label: r.rollNo,
+                  value:
+                    `${fmtNum(qtys[r.id])} ${r.uom}, ` +
+                    `${fmtNum(Number(r.balanceQty ?? 0) - Number(qtys[r.id] || 0))} left`,
+                })),
+                { label: 'Purpose', value: purposeLabel },
+                ...(vendorId ? [{ label: 'Going to', value: vendorName }] : []),
+              ]
+            : [
+                { label: 'Roll', value: picked[0]?.rollNo },
+                {
+                  label: 'Fabric',
+                  value: [picked[0]?.fabricName, picked[0]?.colorCode].filter(Boolean).join(', '),
+                },
+                { label: 'Quantity', value: `${fmtNum(totalQty)} ${picked[0]?.uom ?? ''}` },
+                {
+                  label: 'Left on the roll',
+                  value: `${fmtNum(Number(picked[0]?.balanceQty ?? 0) - totalQty)} ${picked[0]?.uom ?? ''}`,
+                },
+                { label: 'Purpose', value: purposeLabel },
+                ...(vendorId ? [{ label: 'Going to', value: vendorName }] : []),
+              ]
+        }
+        warning={
+          many
+            ? 'This writes a stock ledger OUT for every roll in one transaction. The fabric leaves the store.'
+            : 'This writes a stock ledger OUT in the same transaction. The fabric leaves the store.'
+        }
         confirmLabel="Issue"
         onConfirm={post}
         onCancel={() => setConfirming(false)}
@@ -553,57 +683,3 @@ export default function FabricIssueForm() {
     </div>
   );
 }
-
-/**
- * One step of the issue, either open or folded away.
- *
- * ===========================================================================
- *  WHY THE STEPS COLLAPSE
- * ===========================================================================
- *
- *  Every step used to stay expanded once it was done, so the page only ever
- *  grew: by the time somebody reached "how much" they were scrolling past a
- *  full roll list and a full order list to get to a number box, on a screen
- *  that is used standing at a rack. Nothing said which step you were on, and
- *  changing the roll meant scrolling back up through both lists to find it.
- *
- *  A finished step now folds to a single line carrying its answer, and the one
- *  being worked on is the only thing open. The line stays clickable, because
- *  the commonest correction on this screen is "wrong roll" and it should cost
- *  one tap rather than a scroll.
- */
-function Step({ index, title, summary, open, done, onReopen, children }) {
-  if (!open && done) {
-    return (
-      <button type="button" className="floor-step is-done" onClick={onReopen}>
-        <span className="floor-step-no">{index}</span>
-        <span className="floor-step-body">
-          <span className="floor-step-title">{title}</span>
-          <span className="floor-step-summary">{summary}</span>
-        </span>
-        <span className="floor-step-change">Change</span>
-      </button>
-    );
-  }
-
-  if (!open) {
-    return (
-      <div className="floor-step is-waiting" aria-disabled="true">
-        <span className="floor-step-no">{index}</span>
-        <span className="floor-step-body">
-          <span className="floor-step-title">{title}</span>
-        </span>
-      </div>
-    );
-  }
-
-  return (
-    <section className="floor-step-open">
-      <div className="fieldset-title">
-        {index} &middot; {title}
-      </div>
-      {children}
-    </section>
-  );
-}
-

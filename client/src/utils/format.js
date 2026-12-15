@@ -33,9 +33,6 @@
 /** The office's timezone. Not the browser's. */
 export const DISPLAY_TIMEZONE = 'Asia/Kolkata';
 
-/** The office's date format. */
-export const DATE_FORMAT = 'DD-MM-YYYY';
-
 const DATE_PARTS = new Intl.DateTimeFormat('en-GB', {
   timeZone: DISPLAY_TIMEZONE,
   year: 'numeric',
@@ -98,7 +95,6 @@ export function toDateInput(value) {
   return `${parts.year}-${parts.month}-${parts.day}`;
 }
 
-/** Today, in Asia/Kolkata, ready for an `<input type="date">`. */
 /**
  * "Now", in the shape `<input type="datetime-local">` wants: YYYY-MM-DDTHH:mm,
  * in the BROWSER'S OWN timezone rather than UTC.
@@ -117,15 +113,14 @@ export function nowLocalInput() {
   );
 }
 
+/** Today, in Asia/Kolkata, ready for an `<input type="date">`. */
 export function todayInput() {
   return toDateInput(new Date());
 }
 
-/** How long ago, in whole days. For "waiting since" columns. */
-export function daysAgo(value) {
-  const date = parse(value);
-  if (!date) return null;
-  return Math.floor((Date.now() - date.getTime()) / 86400000);
+/** The last `days` days up to today, as report date filters. */
+export function lastDaysRange(days) {
+  return { dateFrom: toDateInput(new Date(Date.now() - days * 86_400_000)), dateTo: todayInput() };
 }
 
 // ---------------------------------------------------------------------------
@@ -196,6 +191,48 @@ export function fmtPctFromFraction(value, { decimals = 2, fallback = '-' } = {})
 const ACRONYMS = new Set([
   'GRN', 'PO', 'GST', 'GSTIN', 'HSN', 'BOM', 'UOM', 'GSM', 'QC', 'MRN', 'FOB', 'CIF',
 ]);
+
+/**
+ * An order as a dropdown shows it: number, then buyer - "SO-00150 · Demo Retail BV (DRB)".
+ * An order number alone means nothing to somebody picking from forty of them.
+ * The buyer comes nested from /orders/options and flattened from the
+ * per-stage order lists, so both shapes are read.
+ */
+export function fmtOrder(o) {
+  return [o?.orderNo, orderBuyer(o)].filter(Boolean).join(', ');
+}
+
+/** fmtOrder with the style between - "SO-00150 · ST-221 · Demo Retail BV (DRB)". */
+export function fmtOrderStyle(o) {
+  return [o?.orderNo, o?.style?.styleNo ?? o?.styleNo, orderBuyer(o)].filter(Boolean).join(', ');
+}
+
+/** A BOM material an order needs - "Accessories / Button · Navy · 510 Pcs". */
+export function fmtBomMaterial(m) {
+  const what = m.subCategory || m.accessoriesItem;
+  return [
+    [m.itemCategory, what].filter(Boolean).join(' / '),
+    m.colorCode,
+    `${fmtNum(m.qty, { decimals: 4 })} ${m.uom}`,
+  ].filter(Boolean).join(', ');
+}
+
+function orderBuyer(o) {
+  return fmtBuyer(o?.buyer ?? { buyerName: o?.buyerName, buyerCode: o?.buyerCode });
+}
+
+/**
+ * A vendor or buyer as a dropdown shows it: name, then code - "Shree Dyeing (V-014)".
+ * The office knows some parties by name and some by code, and the dropdown
+ * filters on the label, so both have to be in it.
+ */
+export function fmtVendor(v) {
+  return v?.vendorCode ? `${v.vendorName} (${v.vendorCode})` : (v?.vendorName ?? '');
+}
+
+export function fmtBuyer(b) {
+  return b?.buyerCode ? `${b.buyerName} (${b.buyerCode})` : (b?.buyerName ?? '');
+}
 
 export function fmtEnum(value, fallback = '-') {
   if (!value) return fallback;

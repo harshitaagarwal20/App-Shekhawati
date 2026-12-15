@@ -29,6 +29,10 @@ export default defineConfig({
   },
   server: {
     port: 5175,
+    // Fail instead of drifting. Without this a second `npm run dev` while 5175
+    // is taken quietly starts on 5176; a tab opened there loses its API the
+    // moment that copy stops, and reports only "The server is unreachable".
+    strictPort: true,
     // Proxying /api in development means the browser sees one origin, so the
     // client never needs to know the API host and CORS stays out of the way.
     proxy: {
@@ -59,5 +63,27 @@ export default defineConfig({
      * has to read a trace; there is no reason to ship them to the browser.
      */
     sourcemap: 'hidden',
+    /**
+     * Libraries in chunks of their own.
+     *
+     * React, the router and axios change only when package.json does, but
+     * bundled with our code they got a new hash on every deploy and every user
+     * downloaded them again. Split out, a deploy invalidates only the app's own
+     * chunks and the vendor ones stay in the browser cache for the year the
+     * server allows.
+     *
+     * The form libraries get a chunk too: only lazy screens import them, so it
+     * stays off the startup path, and the first form opened caches it for
+     * every other form.
+     */
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (/[\\/]node_modules[\\/](zod|react-hook-form|@hookform)[\\/]/.test(id)) return 'vendor-forms';
+          return 'vendor';
+        },
+      },
+    },
   },
 });

@@ -27,6 +27,7 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
@@ -74,6 +75,8 @@ export default function Users() {
 
   const [allRoles, setAllRoles] = useState([]);
   const [employeeOptions, setEmployeeOptions] = useState([]);
+  // Narrows the employee list; not saved - the department is the employee's.
+  const [empDept, setEmpDept] = useState('');
   const [editing, setEditing] = useState(null); // 'new' | record
   const [selectedRoles, setSelectedRoles] = useState([]);
   const [managingRoles, setManagingRoles] = useState(null);
@@ -90,7 +93,9 @@ export default function Users() {
 
   const isNew = editing === 'new';
   const form = useForm({ resolver: zodResolver(isNew ? createSchema : editSchema) });
-  const { register, handleSubmit, reset, setError, watch, formState } = form;
+  const { register, handleSubmit, reset, setError, setValue, watch, formState } = form;
+  const departments = [...new Set(employeeOptions.map((o) => o.department).filter(Boolean))].sort();
+  const deptEmployees = empDept ? employeeOptions.filter((o) => o.department === empDept) : employeeOptions;
 
   useEffect(() => {
     rolesApi.list({ pageSize: 100 }).then((r) => setAllRoles(r.rows)).catch(loadFailed(setAllRoles, 'all roles'));
@@ -101,12 +106,14 @@ export default function Users() {
     setFormError('');
     setSelectedRoles([]);
     reset({ username: '', fullName: '', email: '', password: '', employeeId: '' });
+    setEmpDept('');
     setEditing('new');
   }
 
   function openEdit(row) {
     setFormError('');
     reset({ fullName: row.fullName, email: row.email ?? '', employeeId: row.employee?.id ?? '' });
+    setEmpDept(row.employee?.department ?? '');
     setEditing(row);
   }
 
@@ -213,7 +220,7 @@ export default function Users() {
       options={allRoles.map((r) => ({ value: r.code, label: r.name, hint: r.code }))}
       selected={selectedRoles}
       onChange={setSelectedRoles}
-      placeholder="Select roles..."
+      placeholder="Select roles…"
       emptyLabel="No roles available."
     />
   );
@@ -252,7 +259,7 @@ export default function Users() {
               <TextInput
                 id="u-search"
                 type="search"
-                placeholder="Search username, name or email..."
+                placeholder="Search username, name or email…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -279,6 +286,7 @@ export default function Users() {
               onChange={(e) => list.setFilter('status', e.target.value)}
             />
           </Field>
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -298,7 +306,7 @@ export default function Users() {
               {list.loading && (
                 <tr>
                   <td colSpan={7} className="loading-row">
-                    <Spinner label="Loading users..." />
+                    <Spinner label="Loading users…" />
                   </td>
                 </tr>
               )}
@@ -328,7 +336,11 @@ export default function Users() {
                         {u.roles.length === 0 && <span className="faint">none</span>}
                       </div>
                     </td>
-                    <td className="muted">{u.employee ? `${u.employee.empId} · ${u.employee.empName}` : '-'}</td>
+                    <td className="muted">
+                      {u.employee
+                        ? `${u.employee.empId}, ${u.employee.empName}${u.employee.department ? ` (${u.employee.department})` : ''}`
+                        : '-'}
+                    </td>
                     <td className="muted nowrap">
                       {u.lastLoginAt ? fmtDateTime(u.lastLoginAt) : 'never'}
                     </td>
@@ -393,18 +405,37 @@ export default function Users() {
                 <Field label="Email" error={formState.errors.email?.message}>
                   <TextInput type="email" autoComplete="off" error={formState.errors.email} {...register('email')} />
                 </Field>
+                <Field label="Department" htmlFor="u-dept">
+                  <EnumSelect
+                    id="u-dept"
+                    placeholder="All departments"
+                    options={departments}
+                    value={empDept}
+                    onChange={(e) => {
+                      const dept = e.target.value;
+                      setEmpDept(dept);
+                      const linked = employeeOptions.find((o) => o.id === watch('employeeId'));
+                      if (dept && linked && linked.department !== dept) setValue('employeeId', '');
+                    }}
+                  />
+                </Field>
                 <Field
                   label="Linked employee"
                   hint="Links the account to an Employee Master record for checker and issuer columns."
                   error={formState.errors.employeeId?.message}
                 >
                   <RecordSelect
-                    options={employeeOptions}
+                    options={deptEmployees}
                     getValue={(o) => o.id}
-                    getLabel={(o) => `${o.empId} · ${o.empName} (${o.department})`}
+                    getLabel={(o) => `${o.empId}, ${o.empName} (${o.department})`}
                     placeholder="Not linked"
                     value={watch('employeeId') ?? ''}
-                    {...register('employeeId')}
+                    {...register('employeeId', {
+                      onChange: (e) => {
+                        const picked = employeeOptions.find((o) => o.id === e.target.value);
+                        if (picked?.department) setEmpDept(picked.department);
+                      },
+                    })}
                   />
                 </Field>
                 {isNew && (
@@ -435,7 +466,7 @@ export default function Users() {
                 className="btn btn-primary"
                 disabled={formState.isSubmitting || (isNew && selectedRoles.length === 0)}
               >
-                {formState.isSubmitting ? 'Saving...' : 'Save'}
+                {formState.isSubmitting ? 'Saving…' : 'Save'}
               </button>
             </div>
           </form>
@@ -454,7 +485,7 @@ export default function Users() {
           <div className="modal-footer">
             <button type="button" className="btn" onClick={() => setManagingRoles(null)}>Cancel</button>
             <button type="button" className="btn btn-primary" onClick={saveRoles} disabled={busy || selectedRoles.length === 0}>
-              {busy ? 'Saving...' : 'Save roles'}
+              {busy ? 'Saving…' : 'Save roles'}
             </button>
           </div>
         </Modal>
@@ -477,7 +508,7 @@ export default function Users() {
           <div className="modal-footer">
             <button type="button" className="btn" onClick={() => setResetting(null)}>Cancel</button>
             <button type="button" className="btn btn-primary" onClick={doReset} disabled={busy || resetValue.length < 8}>
-              {busy ? 'Resetting...' : 'Reset password'}
+              {busy ? 'Resetting…' : 'Reset password'}
             </button>
           </div>
         </Modal>

@@ -28,12 +28,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import QuotationForm from './QuotationForm.jsx';
-import { fmtDate } from '../../utils/format.js';
+import { fmtDate, fmtOrder, fmtVendor } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 
 const fmtNum = (v) =>
@@ -55,6 +57,8 @@ export default function QuotationList() {
       authorisationStatus: '',
       vendorId: '',
       orderId: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
@@ -116,7 +120,7 @@ export default function QuotationList() {
               <TextInput
                 id="q-search"
                 type="search"
-                placeholder="Search quotation no, item, remarks..."
+                placeholder="Search quotation no, item, remarks…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -128,7 +132,7 @@ export default function QuotationList() {
               id="q-f-vendor"
               options={vendorOptions}
               getValue={(v) => v.id}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All vendors"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
@@ -140,7 +144,7 @@ export default function QuotationList() {
               id="q-f-order"
               options={orderOptions}
               getValue={(o) => o.id}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
@@ -156,6 +160,8 @@ export default function QuotationList() {
               onChange={(e) => list.setFilter('authorisationStatus', e.target.value)}
             />
           </Field>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -179,7 +185,7 @@ export default function QuotationList() {
               {list.loading && (
                 <tr>
                   <td colSpan={11} className="loading-row">
-                    <Spinner label="Loading quotations..." />
+                    <Spinner label="Loading quotations…" />
                   </td>
                 </tr>
               )}
@@ -213,7 +219,7 @@ export default function QuotationList() {
                     <td>
                       {q.item}
                       {(q.subCategory || q.accessoriesItem) && (
-                        <div className="faint">{q.subCategory ?? [q.accessoriesItem, q.accessoryType].filter(Boolean).join(' · ')}</div>
+                        <div className="faint">{q.subCategory ?? q.accessoriesItem}</div>
                       )}
                     </td>
                     <td>{q.vendor?.vendorName ?? '-'}</td>

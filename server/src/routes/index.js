@@ -28,10 +28,25 @@ import {
 import toleranceRoutes from './tolerance.routes.js';
 import reportRoutes from './report.routes.js';
 import dashboardRoutes from './dashboard.routes.js';
+import styleContainerSummaryRoutes from './styleContainerSummary.routes.js';
 import auditRoutes from './audit.routes.js';
 import notificationRoutes from './notification.routes.js';
 import costSheetRoutes from './costSheet.routes.js';
+import stitchingRoutes from './stitching.routes.js';
+import inlineQcRoutes from './inlineQc.routes.js';
+import ironingRoutes from './ironing.routes.js';
+import externalQcRoutes from './externalQc.routes.js';
+import alterationRoutes, { rejectedRegisterRoutes } from './alteration.routes.js';
+import {
+  finishedCheckerRoutes,
+  internalQcRoutes,
+  productionLookupRoutes,
+  reconciliationRoutes,
+  spotRectificationRoutes,
+} from './productionRegister.routes.js';
+import { dispatchRoutes, needleRoutes, packingRoutes } from './shipping.routes.js';
 import { exportRoutes, importRoutes } from './dataTransfer.routes.js';
+import assistantRoutes from './assistant.routes.js';
 
 const router = Router();
 
@@ -88,6 +103,28 @@ router.use('/plan-approvals', planApprovalRoutes);
 router.use('/cutting-challans', cuttingChallanRoutes);
 router.use('/cut-pieces-receipts', cutPiecesReceiptRoutes);
 router.use('/cutting-issues', cuttingIssueRoutes);
+// Production Phase 2 - stitching, hourly monitoring, printing after stitching.
+router.use('/stitching', stitchingRoutes);
+// Phase 3 - Inline QC, on the line beside stitching.
+router.use('/inline-qc', inlineQcRoutes);
+// After stitching, before final QC.
+router.use('/ironing', ironingRoutes);
+// Phase 4 - External QC, the Alteration Unit and the Rejected Register.
+router.use('/external-qc', externalQcRoutes);
+router.use('/alteration', alterationRoutes);
+router.use('/rejected-register', rejectedRegisterRoutes);
+// Phase 5 - final QC, spot rectification and the reconciliation: one register
+// per workbook sheet, all from one engine.
+router.use('/internal-quality-checks', internalQcRoutes);
+router.use('/finished-checker-records', finishedCheckerRoutes);
+router.use('/spot-rectifications', spotRectificationRoutes);
+router.use('/reconciliation-reports', reconciliationRoutes);
+router.use('/production-lookups', productionLookupRoutes);
+// Phase 6 - External QC's Approved to the buyer: needle checking, packing and
+// dispatch.
+router.use('/needle-checking', needleRoutes);
+router.use('/packing', packingRoutes);
+router.use('/dispatches', dispatchRoutes);
 router.use('/excess', excessRoutes);
 // C2 / C3 - the date-versioned tolerance masters, and the gap report.
 router.use('/tolerances', toleranceRoutes);
@@ -100,6 +137,14 @@ router.use('/dashboard', dashboardRoutes);
 // Operational reports. Each one declares its own permission; the catalogue is
 // filtered by it and every run is checked against it.
 router.use('/reports', reportRoutes);
+
+// Every stage of an order, one row per style or per container, with a click
+// from any figure to its documents. Each stage behind its own register's VIEW.
+router.use('/style-container-summary', styleContainerSummaryRoutes);
+
+// Questions answered by Claude from the reports and the uploaded documents,
+// under the asking user's own permissions - see assistant.service.js.
+router.use('/assistant', assistantRoutes);
 
 // Who changed what. Read-only, behind its own permission.
 router.use('/audit', auditRoutes);

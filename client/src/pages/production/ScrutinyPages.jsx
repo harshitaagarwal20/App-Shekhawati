@@ -30,6 +30,7 @@ import {
 } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   EmptyState,
   EnumSelect,
   Field,
@@ -42,6 +43,7 @@ import {
   Spinner,
   TextArea,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import {
   FieldGroup,
@@ -55,12 +57,13 @@ import {
   useZodForm,
 } from '../../components/form.jsx';
 import { StateBadge, WorkflowTrail } from '../../components/workflow.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
+import { Detail, DetailGrid, DocTitle, TraceChain } from '../shared/Detail.jsx';
 import { fabricIssues as fiApi, employees as employeesApi } from '../../services/erp.js';
-import { fmtDate, fmtDateTime, fmtEnum, fmtNum, todayInput } from '../../utils/format.js';
+import { fmtDate, fmtDateTime, fmtEnum, fmtNum, fmtOrder, fmtOrderStyle, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const DECISIONS = [
   { value: 'ACCEPT', label: 'Accept' },
@@ -73,7 +76,7 @@ function DecisionBadge({ decision, locked }) {
   const cls =
     decision === 'ACCEPT' ? 'state-approved' : decision === 'REJECT' ? 'state-rejected' : 'state-rectification';
   return (
-    <span className={`state-badge ${cls}`} title={locked ? 'Finalised' : 'Proposed — not yet finalised'}>
+    <span className={`state-badge ${cls}`} title={locked ? 'Finalised' : 'Proposed, not yet finalised'}>
       {fmtEnum(decision)}
       {!locked && ' (draft)'}
     </span>
@@ -91,7 +94,7 @@ export function ScrutinyList() {
   const list = useResourceList((params) => scrutinyApi.list(params), {
     defaultSort: 'scrutinyDate',
     defaultDir: 'desc',
-    initialFilters: { decision: '', orderId: '', defectType: '', isLocked: '' },
+    initialFilters: { decision: '', orderId: '', dateFrom: '', dateTo: '' },
   });
 
   const [orderOptions, setOrderOptions] = useState([]);
@@ -137,7 +140,7 @@ export function ScrutinyList() {
               <TextInput
                 id="fs-search"
                 type="search"
-                placeholder="Search scrutiny no, defect, checker..."
+                placeholder="Search scrutiny no, defect, checker…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -154,40 +157,20 @@ export function ScrutinyList() {
             />
           </Field>
 
-          <Field label="Defect" htmlFor="fs-f-defect">
-            <MasterSelect
-              id="fs-f-defect"
-              listCode="DefectType"
-              placeholder="All"
-              value={list.filters.defectType ?? ''}
-              onChange={(e) => list.setFilter('defectType', e.target.value)}
-            />
-          </Field>
 
           <Field label="Order" htmlFor="fs-f-order">
             <RecordSelect
               id="fs-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
             />
           </Field>
 
-          <div className="field">
-            <label htmlFor="fs-f-locked">State</label>
-            <EnumSelect
-              id="fs-f-locked"
-              options={[
-                { value: 'false', label: 'Open — awaiting decision' },
-                { value: 'true', label: 'Finalised' },
-              ]}
-              placeholder="All"
-              value={list.filters.isLocked ?? ''}
-              onChange={(e) => list.setFilter('isLocked', e.target.value)}
-            />
-          </div>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -210,7 +193,7 @@ export function ScrutinyList() {
               {list.loading && (
                 <tr>
                   <td colSpan={10} className="loading-row">
-                    <Spinner label="Loading scrutinies..." />
+                    <Spinner label="Loading scrutinies…" />
                   </td>
                 </tr>
               )}
@@ -247,7 +230,7 @@ export function ScrutinyList() {
                     <td>
                       {s.isLocked ? (
                         <span className="faint">
-                          locked{s.amended ? ` · ${s.amendmentCount} amendment(s)` : ''}
+                          locked{s.amended ? `, ${s.amendmentCount} amendment(s)` : ''}
                         </span>
                       ) : (
                         <StateBadge state="DRAFT" />
@@ -346,6 +329,24 @@ function ScrutinyForm({ onSaved, onCancel }) {
     employeesApi.options().then(setEmployees).catch(loadFailed(setEmployees, 'employees'));
   }, []);
 
+  /*
+   * THE ROLL SAYS WHERE IT CAME FROM. It was received against a purchase
+   * order for an order, in a unit: picking it fills Order and UOM, so they are
+   * not chosen a second time. Only blanks are filled - a choice already made
+   * stays.
+   */
+  useEffect(() => {
+    const roll = rolls.find((r) => r.id === rollId);
+    if (!roll) return;
+    const orderOfRoll = roll.grn?.purchaseOrder?.order?.id;
+    if (orderOfRoll && !form.getValues('orderId')) {
+      form.setValue('orderId', orderOfRoll, { shouldValidate: true, shouldDirty: true });
+    }
+    if (roll.uom && !form.getValues('uom')) {
+      form.setValue('uom', roll.uom, { shouldDirty: true });
+    }
+  }, [rollId, rolls, form]);
+
   useEffect(() => {
     if (!rollId) {
       setPreview(null);
@@ -394,7 +395,7 @@ function ScrutinyForm({ onSaved, onCancel }) {
       onDismissBanner={() => setBanner('')}
       busy={busy}
       submitLabel="Record the finding"
-      busyLabel="Recording..."
+      busyLabel="Recording…"
       onCancel={onCancel}
       footerNote="This records what QC found. It does nothing to the roll until the Director finalises a decision."
     >
@@ -408,7 +409,7 @@ function ScrutinyForm({ onSaved, onCancel }) {
             required
             options={rolls}
             getLabel={(r) => r.label}
-            placeholder="Choose the roll inspected..."
+            placeholder="Choose the roll inspected…"
           />
           <RHFRecordSelect
             form={form}
@@ -416,8 +417,8 @@ function ScrutinyForm({ onSaved, onCancel }) {
             label="Order"
             required
             options={orders}
-            getLabel={(o) => `${o.orderNo} — ${o.style?.styleNo ?? ''}`}
-            placeholder="Choose the order..."
+            getLabel={fmtOrderStyle}
+            placeholder="Choose the order…"
           />
           <RHFMasterSelect form={form} name="defectType" label="Defect type" listCode="DefectType" required />
           <RHFQty form={form} name="qtyAffected" label="Qty affected" required uom={preview?.roll.uom} />
@@ -431,7 +432,7 @@ function ScrutinyForm({ onSaved, onCancel }) {
             label="Checked by"
             options={employees}
             getLabel={(e) => `${e.empName} (${e.empId})`}
-            placeholder="Choose the checker..."
+            placeholder="Choose the checker…"
           />
           <RHFInput
             form={form}
@@ -445,7 +446,9 @@ function ScrutinyForm({ onSaved, onCancel }) {
             label="To be authorised by"
             listCode="AuthorisedBy"
           />
-          <RHFTextArea form={form} name="remarks" label="Remarks" className="span-2" />
+          <CollapsibleField className="span-2">
+            <RHFTextArea form={form} name="remarks" label="Remarks" />
+          </CollapsibleField>
         </FieldGroup>
       </div>
 
@@ -505,7 +508,7 @@ export function ScrutinyDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading scrutiny..." />
+          <Spinner label="Loading scrutiny…" />
         </div>
       </div>
     );
@@ -517,7 +520,21 @@ export function ScrutinyDetail() {
   return (
     <>
       <PageHeader
-        title={`Scrutiny ${s.scrutinyNo}`}
+        title={
+          <DocTitle
+            no={s.scrutinyNo}
+            badge={s.isLocked ? fmtEnum(s.decision) : 'Open'}
+            badgeKind={
+              !s.isLocked
+                ? 'pending'
+                : s.decision === 'ACCEPT'
+                  ? 'approved'
+                  : s.decision === 'REJECT'
+                    ? 'rejected'
+                    : 'info'
+            }
+          />
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/scrutinies')}>
@@ -545,8 +562,7 @@ export function ScrutinyDetail() {
 
       {!s.isLocked && (
         <Alert kind="warning">
-          This is a <strong>finding</strong>, not a ruling. The roll is untouched until a decision
-          is finalised.
+          <strong>Awaiting decision.</strong>
           {canDecide && (
             <span className="row" style={{ marginTop: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog('finalise')}>
@@ -577,7 +593,7 @@ export function ScrutinyDetail() {
           s.roll && {
             label: 'Roll',
             value: s.roll.rollNo,
-            sub: `${fmtEnum(s.roll.stage)}${s.roll.isHeld ? ' · held' : ''}`,
+            sub: `${fmtEnum(s.roll.stage)}${s.roll.isHeld ? ', held' : ''}`,
             to: `/inventory/rolls/${s.roll.id}`,
           },
           { label: 'Scrutiny', value: s.scrutinyNo, sub: fmtEnum(s.decision), current: true },
@@ -585,14 +601,12 @@ export function ScrutinyDetail() {
       />
 
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Scrutiny report</div>
         <div className="card-body">
           <DetailGrid>
-            <Detail label="Scrutiny No" value={s.scrutinyNo} mono />
             <Detail label="Date" value={fmtDate(s.scrutinyDate)} />
             <Detail label="Roll No" value={s.roll?.rollNo} mono />
             <Detail label="Fabric" value={s.roll?.fabricName} />
-            <Detail label="Colour" value={s.roll?.colorCode} />
+            <Detail label="Color" value={s.roll?.colorCode} />
             <Detail label="Defect type" value={s.defectType} />
             <Detail label="Order No" value={s.order?.orderNo} mono />
             <Detail label="Style No" value={s.style?.styleNo} mono />
@@ -636,7 +650,7 @@ export function ScrutinyDetail() {
                         <td className="num">
                           {fmtNum(d.qty)} {d.uom}
                         </td>
-                        <td>{d.remarks ?? '-'}</td>
+                        <td className="wrap">{d.remarks ?? '-'}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -653,9 +667,6 @@ export function ScrutinyDetail() {
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-header">
             <span>Amendments</span>
-            <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-              what the record said before each change
-            </span>
           </div>
           <TableWrap>
             <table className="data">
@@ -672,12 +683,12 @@ export function ScrutinyDetail() {
                   <tr key={a.id}>
                     <td className="faint">{a.amendmentNo}</td>
                     <td className="nowrap">{fmtDateTime(a.amendedAt)}</td>
-                    <td>{a.reason}</td>
+                    <td className="wrap">{a.reason}</td>
                     <td>
                       {Object.keys(a.changes?.after ?? {}).map((field) => (
                         <div key={field}>
-                          <strong>{field}</strong>: {String(a.changes.before[field] ?? '—')} →{' '}
-                          {String(a.changes.after[field] ?? '—')}
+                          <strong>{field}</strong>: {String(a.changes.before[field] ?? '-')} →{' '}
+                          {String(a.changes.after[field] ?? '-')}
                         </div>
                       ))}
                     </td>
@@ -846,7 +857,7 @@ function FinaliseDialog({ scrutiny, onCancel, onDone }) {
             onClick={go}
             disabled={busy || !defectsOk}
           >
-            {busy ? 'Working...' : `Finalise as ${fmtEnum(decision)}`}
+            {busy ? 'Working…' : `Finalise as ${fmtEnum(decision)}`}
           </button>
         </>
       }
@@ -855,7 +866,7 @@ function FinaliseDialog({ scrutiny, onCancel, onDone }) {
         <Alert kind="error">{error}</Alert>
 
         <p style={{ marginTop: 0 }}>
-          <strong>{scrutiny.defectType}</strong> on roll {scrutiny.roll?.rollNo} —{' '}
+          <strong>{scrutiny.defectType}</strong> on roll {scrutiny.roll?.rollNo}:{' '}
           {fmtNum(scrutiny.qtyAffected)} {scrutiny.uom} affected
           {scrutiny.affectedPctOfRoll && `, ${scrutiny.affectedPctOfRoll}% of the roll`}.
         </p>
@@ -880,18 +891,14 @@ function FinaliseDialog({ scrutiny, onCancel, onDone }) {
             Required for REWORK and REJECT. Shown for ACCEPT too, because a
             checker who found something and accepted it anyway should be able
             to say so — it is just not compulsory there. */}
-        {alreadyHas ? (
-          <Alert kind="info">
-            {scrutiny.defects.length} defect line(s) already recorded against this scrutiny.
-          </Alert>
-        ) : (
+        {alreadyHas ? null : (
           <>
             <h4 style={{ marginBottom: 4 }}>
               What was found{needsDefects ? ' *' : ''}
             </h4>
             <p className="hint" style={{ marginTop: 0 }}>
               {needsDefects
-                ? `A ${fmtEnum(decision).toLowerCase()} needs at least one finding — which roll, how much, and what the defect was.`
+                ? `A ${fmtEnum(decision).toLowerCase()} needs at least one finding: which roll, how much, and what the defect was.`
                 : 'Optional for an accept, but worth recording if anything was found.'}
             </p>
 
@@ -989,9 +996,11 @@ function FinaliseDialog({ scrutiny, onCancel, onDone }) {
           />
         </Field>
 
-        <Field label="Remarks">
-          <TextArea rows={3} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        <CollapsibleField>
+          <Field label="Remarks">
+            <TextArea rows={3} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
 
         <Alert kind="warning">
           <strong>This locks the record.</strong> After finalising, the only way to change anything
@@ -1047,18 +1056,13 @@ function AmendDialog({ scrutiny, onCancel, onDone }) {
             onClick={go}
             disabled={busy || nothingChanged || reason.trim().length < 3}
           >
-            {busy ? 'Working...' : 'Record the amendment'}
+            {busy ? 'Working…' : 'Record the amendment'}
           </button>
         </>
       }
     >
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
-
-        <p style={{ marginTop: 0 }}>
-          This record is locked. An amendment writes what it says now onto the amendment trail, and
-          then applies the change — so the original stays recoverable.
-        </p>
 
         <Field label="Reason" required>
           <TextArea rows={2} value={reason} onChange={(e) => setReason(e.target.value)} />
@@ -1099,13 +1103,15 @@ function AmendDialog({ scrutiny, onCancel, onDone }) {
           />
         </Field>
 
-        <Field label="Remarks">
-          <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        <CollapsibleField>
+          <Field label="Remarks">
+            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
 
         {decision && decision !== scrutiny.decision && (
           <Alert kind="warning">
-            Changing the decision also moves the roll — an amendment that said &ldquo;actually,
+            Changing the decision also moves the roll: an amendment that said &ldquo;actually,
             reject&rdquo; and left the roll released would be worse than no amendment at all.
           </Alert>
         )}

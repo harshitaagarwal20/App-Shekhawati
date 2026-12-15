@@ -64,10 +64,6 @@ const DEFAULT_CATEGORY = 'Fabric';
  * item - a fabric weight from L_FabricSubCat, a stationery article from
  * L_StationeryItem - and `subCategoryListFor()` is what decides. See
  * `assertRowDropdowns()`.
- *
- * `accessoryType` is absent for a different reason: a purchase order carries
- * it as FREE TEXT, and a value refused here that a PO accepts would mean the
- * trim could be ordered but not loaded.
  */
 const LIST_FIELDS = [
   ['itemCategory', 'ItemCategory'],
@@ -96,7 +92,6 @@ function normaliseRow(raw, i) {
   const subCategory = String(raw.subCategory ?? raw.fabricType ?? '').trim();
   const colorCode = String(raw.colorCode ?? raw.color ?? '').trim();
   const accessoriesItem = String(raw.accessoriesItem ?? '').trim();
-  const accessoryType = String(raw.accessoryType ?? '').trim();
   const qty = D(raw.qty ?? 0);
 
   /*
@@ -118,7 +113,7 @@ function normaliseRow(raw, i) {
 
   if (rollTracked) {
     if (!subCategory) throw ApiError.badRequest('Fabric type is required', at('subCategory'));
-    if (!colorCode) throw ApiError.badRequest('Colour is required', at('colorCode'));
+    if (!colorCode) throw ApiError.badRequest('Color is required', at('colorCode'));
   } else {
     if (!accessoriesItem) {
       throw ApiError.badRequest(
@@ -146,7 +141,6 @@ function normaliseRow(raw, i) {
     subCategory,
     colorCode,
     accessoriesItem,
-    accessoryType,
     /** Decided once, here, so nothing downstream re-derives it per branch. */
     rollTracked,
     gsm: raw.gsm ? String(raw.gsm).trim() : null,
@@ -243,6 +237,18 @@ async function openingAlreadyPosted(tx, itemId, { rollTracked = true } = {}) {
 }
 
 /**
+ * Has go-live stock been loaded at all? Asked by the sidebar, which drops its
+ * Opening Stock link once it has. Any opening balance counts - a reversed one
+ * included, since somebody has clearly been through the setup.
+ */
+export async function status() {
+  const entries = await prisma.stockLedger.count({
+    where: { documentType: 'OPENING_BALANCE', direction: 'IN' },
+  });
+  return { loaded: entries > 0 };
+}
+
+/**
  * What the file WOULD do, worked out without writing anything.
  *
  * Every refusal `apply()` would make is made here too, so the office sees the
@@ -272,7 +278,7 @@ export async function preview(rows) {
     // Two rows for the same cloth are one stock figure. Posting both would
     // leave the second refused by the guard after the first had committed.
     if (seen.has(key)) {
-      problems.push(`Same fabric and colour as line ${seen.get(key)}. Combine them into one row.`);
+      problems.push(`Same fabric and color as line ${seen.get(key)}. Combine them into one row.`);
     } else {
       seen.set(key, row.lineNo);
     }

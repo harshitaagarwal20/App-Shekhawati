@@ -3,10 +3,12 @@
  * "Shekwati Impex formats.xlsx" (row 4 = list name, rows 5+ = values).
  *
  * Only the lists consumed by an IN-SCOPE module are seeded. The workbook also
- * carries Operation, InformTo, RejectReason, SentFor, StatusDispatch,
- * StatusRecon, StatusQC, YesNo and InspDefect26, all of which belong to the
- * post-Cutting-Issue modules that are explicitly out of scope; they are
- * deliberately left out.
+ * carries RejectReason, SentFor, StatusDispatch and YesNo, which belong to
+ * packing and dispatch (not built) or to sheets built without them (the
+ * Rejected Register takes the stage's own reason); they are deliberately left
+ * out. StatusQC, InspDefect26 and StatusRecon arrived with Phase 5. InformTo is not a list
+ * here either: Inline QC names a person with a login, not a job title, so the
+ * Action needed list has someone to land on.
  *
  * Lists whose values drive workflow logic (StatusGeneral, StatusApproval,
  * StatusActive, GatePassType, Decision, StatusGatePass, StatusDyeRecv,
@@ -133,28 +135,9 @@ export const masterLists = [
     ],
   },
   {
-    /*
-     * Which button, which zipper. Each value names the Accessories Item it
-     * belongs to in `attributes.item`, and the Variety dropdown shows only the
-     * values of the item chosen beside it.
-     */
-    code: 'AccessoryVariety',
-    name: 'Accessory Variety',
-    description: 'Which kind of an accessories item - Button: 4-hole horn 18L. Each value belongs to one item.',
-    values: [
-      { value: '4-hole horn 18L', attributes: { item: 'Button' } },
-      { value: '2-hole plastic 24L', attributes: { item: 'Button' } },
-      { value: 'Metal shank 20L', attributes: { item: 'Button' } },
-      { value: '#5 metal 20cm', attributes: { item: 'Zipper' } },
-      { value: '#3 nylon 15cm', attributes: { item: 'Zipper' } },
-      { value: '1.25" webbing', attributes: { item: 'Cotton Handle' } },
-      { value: '1.5" webbing', attributes: { item: 'Cotton Handle' } },
-    ],
-  },
-  {
     code: 'ColorCode',
     name: 'Color Code',
-    description: 'Order / PO / Fabric Issue / Dye issue - Colour dropdown (L_ColorCode)',
+    description: 'Order / PO / Fabric Issue / Dye issue - Color dropdown (L_ColorCode)',
     values: [
       'Natural',
       'Night Black',
@@ -172,7 +155,6 @@ export const masterLists = [
       'Olive',
       'Royal Blue',
       'Red',
-      'Mid Night Blue',
       'Sky Gray',
       'Dark Green',
       'Sand Gbeige',
@@ -239,13 +221,16 @@ export const masterLists = [
       'QC',
       'Packing',
       'Dispatch',
+      'Finishing',
+      // Phase 4 - the Alteration Staff dropdown lists this department.
+      'Alteration',
     ],
   },
   {
     code: 'Designation',
     name: 'Designation',
     description: 'Employee Master - Designation (L_Designation)',
-    values: ['Checker', 'Operator', 'Tailor', 'Supervisor', 'Manager', 'GM', 'Director'],
+    values: ['Checker', 'Operator', 'Tailor', 'Supervisor', 'Manager', 'GM', 'Director', 'Ironer'],
   },
   {
     code: 'StitchingUnit',
@@ -257,6 +242,35 @@ export const masterLists = [
       'Unit 3 - Ramesh',
       'Unit 4 - Suresh',
     ],
+  },
+  {
+    /*
+     * Phase 2 - the Hourly Monitoring columns, in the order shown. The office
+     * changes the slots here, on the Dropdown Lists screen; nothing is coded.
+     * "1:00" .. "6:30" are afternoon times, as the floor writes them.
+     */
+    code: 'HourlySlot',
+    name: 'Hourly Slot',
+    description: 'Hourly Monitoring - the time-slot columns, in the order shown (L_HourlySlot)',
+    values: ['10:00', '11:00', '12:00', '1:00', '2:00', '3:00', '4:00', '5:30', '6:30'],
+  },
+  {
+    /*
+     * Phase 3 - the stitching operation an Inline QC Size check looked at.
+     * The defects themselves come from DefectType below, the workbook's one
+     * shared defect list.
+     */
+    code: 'Operation',
+    name: 'Operation',
+    description: 'Inline QC (Size check) - the stitching operation checked (L_Operation)',
+    values: ['Body Stitch', 'Handle Attach', 'Hemming', 'Label Attach', 'Lupi Stitch', 'Gusset Stitch', 'Final Trim'],
+  },
+  {
+    /* Ironing - why a piece was damaged at the ironing table. */
+    code: 'IroningDamage',
+    name: 'Ironing Damage',
+    description: 'Ironing - the damage type of a piece damaged at the ironing table (L_IroningDamage)',
+    values: ['Iron Shine', 'Scorch-Burn', 'Water Mark'],
   },
   {
     code: 'ContainerNo',
@@ -295,7 +309,7 @@ export const masterLists = [
     code: 'DefectType',
     name: 'Defect Type',
     description:
-      'Fabric Scrutiny Report - Defect Type (L_DefectType). The workbook keeps one shared defect list; the fabric-side values are the ones used in scope.',
+      'Fabric Scrutiny Report and Inline QC - Defect Type (L_DefectType). The workbook keeps one shared defect list for fabric and stitching defects.',
     values: [
       'Dyeing Shade Variation',
       'Weaving Defect',
@@ -313,6 +327,74 @@ export const masterLists = [
       'Wrong Side Lupi',
       'Double Stitch',
       'Without Stitch',
+    ],
+  },
+  {
+    /* Phase 5 - the Internal Quality Check's verdict. Rejected sends the work back to a unit. */
+    code: 'StatusQC',
+    name: 'Status QC',
+    description: 'Internal Quality Check - Status (L_StatusQC)',
+    values: ['Approved', 'Rejected', 'Alteration'],
+  },
+  {
+    /*
+     * Phase 5 - the Particulars of the agency's inspection report, one line
+     * each on the External QC entry's grid ("External Secondary Checking").
+     */
+    code: 'InspDefect26',
+    name: 'Inspection Defect',
+    description: 'External QC - inspection report Particulars, the 26 inspection defects (L_InspDefect26)',
+    values: [
+      'Stitch skipping',
+      'Open stitch',
+      'Sewing shifted / Uneven',
+      'Sewing shifted / Gathering',
+      'Over / Double stitch',
+      'Yarn cutting / Uncut thread',
+      'Blind-stitch defect / Open seam',
+      'Pilling / Fly yarn',
+      'Press',
+      'Over / Doubling stitch',
+      'Fabric no strength / Fabric fault',
+      'Side stitch / Overlock',
+      'Color difference / Shade',
+      'Size difference',
+      'Breakage / Damage / Eyelet breakage',
+      'Needle hole',
+      'Thread breakage / Broken stitch',
+      'Dirt / Spot',
+      'Walking shade / Running shade',
+      'Overlock tension',
+      'Label mistake',
+      'Handle placement',
+      'Pressing mark',
+      'Oil spot / Stain',
+      'Chalk mark',
+      'Fastener opening / Closing defect',
+    ],
+  },
+  {
+    /* Phase 5 - the planner's verdict on the Reconciliation Report. */
+    code: 'StatusRecon',
+    name: 'Status Recon',
+    description: 'Reconciliation Report - Status (L_StatusRecon)',
+    values: ['Matched', 'Variance Found'],
+  },
+  {
+    code: 'CutPieceDefect',
+    name: 'Cut Piece Defect',
+    description: 'Cut Pieces Receipt - sample check defect types (L_CutPieceDefect)',
+    values: [
+      'Hole',
+      'Stain',
+      'Shade Variation',
+      'Weaving Fault',
+      'Mis-cut / Wrong Shape',
+      'Wrong Size',
+      'Notch Missing',
+      'Fraying Edge',
+      'Print Defect',
+      'Wrong Grain',
     ],
   },
   {

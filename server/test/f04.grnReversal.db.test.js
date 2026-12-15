@@ -83,11 +83,18 @@ before(async () => {
   maker = { userId: users[0].id, fullName: `F04 maker ${users[0].username}` };
   checker = { userId: users[1].id, fullName: `F04 checker ${users[1].username}` };
 
+  // One that can take goods: grn.service refuses a receipt against a PO that
+  // is not APPROVED, or is cancelled - and the newest seeded PO is pending.
   po = await prisma.purchaseOrder.findFirst({
-    where: { deletedAt: null, workflowState: { notIn: ['CANCELLED', 'REJECTED'] } },
+    where: {
+      deletedAt: null,
+      approvalStatus: 'APPROVED',
+      status: { not: 'CANCELLED' },
+      workflowState: { notIn: ['CANCELLED', 'REJECTED'] },
+    },
     orderBy: { createdAt: 'desc' },
   });
-  assert.ok(po, 'seed must provide a purchase order');
+  assert.ok(po, 'seed must provide an approved purchase order');
 
   // The order's figures as they stood, so `after()` can put them back exactly.
   poBefore = { receivedQty: po.receivedQty, payableQty: po.payableQty, status: po.status };
@@ -274,7 +281,7 @@ describe('F-04 - a posted receipt can be corrected', { skip: skipIfNoDb() }, () 
      * A reversal that undoes the stock and then refuses the correction has
      * moved the problem rather than solved it. Both the bill number and the
      * roll label have to come back, and each is freed by its own partial
-     * unique index - grns_live_bill_per_po and fabric_rolls_live_roll_no.
+     * unique index - grns_live_bill_per_po and fabric_rolls_live_roll_no_per_grn.
      */
     const right = await receive({ qty: 4, billNo, rollNo });
 
@@ -296,25 +303,56 @@ describe('F-04 - a posted receipt can be corrected', { skip: skipIfNoDb() }, () 
     assert.equal(D(writtenOff.balanceQty).toFixed(4), '0.0000');
     assert.ok(writtenOff.deletedAt, 'a written-off roll is out of every live-roll query');
   });
+
+  test('a roll number repeats across receipts, but not within one', async () => {
+    const rollNo = `F04T${stamp}`.slice(0, 40);
+
+    /*
+     * Mills restart their roll numbers: roll "250" arrives for one buyer and
+     * another roll "250" for a different buyer a month later. Both have to be
+     * enterable under the number printed on them.
+     */
+    const first = await receive({ qty: 4, rollNo });
+    const second = await receive({ qty: 4, rollNo });
+    assert.notEqual(first.id, second.id);
+    const live = await prisma.fabricRoll.count({ where: { rollNo, writtenOffAt: null } });
+    assert.equal(live, 2, 'the same roll number must be accepted on a second receipt');
+
+    // The same number twice on ONE receipt is a typing slip, and is refused.
+    await assert.rejects(
+      () =>
+        grnSvc.create(
+          {
+            purchaseOrderId: po.id,
+            billNo: `F04-DUP-${stamp}`,
+            purpose: 'RAW_MATERIAL',
+            receivingQty: '4',
+            rolls: [
+              { rollNo, qty: '2' },
+              { rollNo, qty: '2' },
+            ],
+            acknowledgeToleranceBreach: true,
+          },
+          maker,
+        ),
+      (e) => /appears twice/i.test(e.message),
+    );
+  });
 });
 
 describe('F-04 - what a reversal refuses', { skip: skipIfNoDb() }, () => {
-  test('the person who raised it cannot also sign it', async () => {
+  // Maker-checker is switched off everywhere, reversals included, at the
+  // owner's instruction (domain/makerChecker.js). The person who raised a
+  // reversal may sign it, and signing it posts it. The trail still records
+  // that one person did both.
+  test('the person who raised it may also sign it - maker-checker is off', async () => {
     const grn = await receive({ qty: 6 });
     const rev = await raise(grn, 'Rate was taken from the previous bill by mistake.');
 
-    await assert.rejects(
-      () => revSvc.approve(rev.id, {}, maker),
-      (e) => /cannot also approve|maker and checker/i.test(e.message),
-      'this is the one document whose whole purpose is to undo the raiser\'s own work, so ' +
-        'self-approval would leave no maker-checker at all',
-    );
+    await revSvc.approve(rev.id, {}, maker);
 
-    // And the refusal left the ledger alone.
     const after = await prisma.grnReversal.findUnique({ where: { id: rev.id } });
-    assert.equal(after.postedAt, null, 'a refused approval must not have posted anything');
-
-    await revSvc.approve(rev.id, {}, checker);
+    assert.ok(after.postedAt, 'approving it posts it');
   });
 
   test('a receipt is reversed once', async () => {

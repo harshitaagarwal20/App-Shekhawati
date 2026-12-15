@@ -12,6 +12,8 @@
 
 import { z } from 'zod';
 import { isoDate, uuid } from './common.validator.js';
+import { STOCK_STAGE_CODES } from '../domain/stockStage.js';
+import { FABRIC_STAGE_CODES, MAP_STATUSES, TRACK_STATUSES } from '../domain/fabricStage.js';
 
 
 export const reportQuery = z
@@ -20,6 +22,8 @@ export const reportQuery = z
     buyerId: uuid.optional(),
     vendorId: uuid.optional(),
     orderId: uuid.optional(),
+    styleId: uuid.optional(),
+    itemId: uuid.optional(),
 
     // Where
     location: z.string().trim().max(80).optional(),
@@ -45,10 +49,38 @@ export const reportQuery = z
       ])
       .optional(),
 
+    /** Where stock sits - stock-by-stage. Not a roll stage: see reports.stock.js. */
+    stockStage: z.enum(STOCK_STAGE_CODES).optional(),
+
+    /** Job work process - jobworker-performance. */
+    process: z.enum(['DYEING', 'PRINTING', 'WASHING', 'FINISHING']).optional(),
+    /** Which QC stage's defects - defect-reasons. */
+    qcStage: z.enum(['FABRIC_SCRUTINY', 'CUT_PIECES', 'INLINE_QC', 'EXTERNAL_QC', 'REJECTED']).optional(),
+    /** Which severity of the inspection report - external-qc-defects. */
+    severity: z.enum(['CRITICAL', 'MAJOR', 'MINOR']).optional(),
+
+    // The inventory reports - docs/INVENTORY-REPORTS.md.
+    /** Stock movement: inward or outward. */
+    movementType: z.enum(['INWARD', 'OUTWARD']).optional(),
+    /** Packing history: where a packing line stands. */
+    packStatus: z.enum(['PACKED', 'AWAITING_DISPATCH', 'DISPATCHED', 'DELIVERED']).optional(),
+    /** Shipment details: the status worked out from the dates. */
+    shipStatus: z
+      .enum(['AWAITING_DISPATCH', 'IN_TRANSIT', 'OVERDUE', 'DELIVERED', 'DELIVERED_LATE'])
+      .optional(),
+    /** Fabric stage-wise: the stage and the row status. */
+    fabricStage: z.enum(FABRIC_STAGE_CODES).optional(),
+    trackStatus: z.enum(TRACK_STATUSES).optional(),
+    /** Fabric mapping: the row status. */
+    mapStatus: z.enum(MAP_STATUSES).optional(),
+    /** GRN audit trail (and the drill-down into it): part of a GRN number. */
+    grnNo: z.string().trim().max(40).optional(),
+    invoiceNo: z.string().trim().max(60).optional(),
+    containerNo: z.string().trim().max(40).optional(),
+
     // What state
     status: z.string().trim().max(30).optional(),
-    approvalStatus: z.enum(['PENDING', 'APPROVED', 'REJECTED']).optional(),
-    decision: z.enum(['ACCEPT', 'REJECT', 'REWORK']).optional(),
+    inspectionStatus: z.enum(['PENDING', 'PASSED', 'FAILED']).optional(),
 
     // When
     dateFrom: isoDate.optional(),
@@ -66,6 +98,8 @@ export const reportQuery = z
      * always the whole thing. See `runForExport` in the service.
      */
     page: z.coerce.number().int().positive().optional(),
-    pageSize: z.coerce.number().int().positive().max(500).optional(),
+    pageSize: z.coerce.number().int().positive().max(5000).optional(),
+    /** '1' runs the report again instead of reusing the last minute's run. */
+    fresh: z.enum(['1']).optional(),
   })
   .passthrough();

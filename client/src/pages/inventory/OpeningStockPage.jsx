@@ -34,7 +34,6 @@ import {
   Spinner,
   TextArea,
   TextInput,
-  VarietySelect,
 } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 import { fmtNum } from '../../utils/format.js';
@@ -58,7 +57,7 @@ const key = () => `r${++seq}`;
 const blank = (mode) =>
   mode === ACCESSORIES
     ? {
-        key: key(), accessoriesItem: '', accessoryType: '', color: '', qty: '', uom: '',
+        key: key(), accessoriesItem: '', color: '', qty: '', uom: '',
         rate: '', location: 'MAIN STORE',
       }
     : {
@@ -80,9 +79,9 @@ const toNum = (c) => String(c).replace(/,/g, '');
  * FABRIC expects the office's three columns in order: type, colour, quantity.
  *
  * ACCESSORIES cannot assume a fixed position, because some sheets carry a
- * variety column between the item and the quantity and some do not. So the
- * quantity is the first numeric cell after the item, anything between the two
- * is the variety, and whatever follows is taken as the unit. A sheet with no
+ * description column between the item and the quantity and some do not. So
+ * the quantity is the first numeric cell after the item, anything between the
+ * two is ignored, and whatever follows is taken as the unit. A sheet with no
  * unit column leaves it to the default chosen above the paste box - a trim
  * sheet is almost always all in one unit, and UOM is part of the item's
  * identity, so it is asked for rather than guessed per row.
@@ -102,7 +101,6 @@ function parsePaste(text, mode, defaultUom) {
         return {
           ...blank(ACCESSORIES),
           accessoriesItem: cells[0],
-          accessoryType: cells.slice(1, qtyAt).filter(Boolean).join(' '),
           qty: toNum(cells[qtyAt]),
           uom: cells[qtyAt + 1] || defaultUom || '',
         };
@@ -154,7 +152,6 @@ export default function OpeningStockPage() {
         ? {
             itemCategory: 'Accessories',
             accessoriesItem: r.accessoriesItem,
-            accessoryType: r.accessoryType || undefined,
             colorCode: r.color || undefined,
             qty: String(r.qty),
             uom: r.uom || undefined,
@@ -217,8 +214,7 @@ export default function OpeningStockPage() {
       <>
         <PageHeader title="Opening stock" />
         <Alert kind="error">
-          Loading opening stock needs FABRIC_ROLL.CREATE - it puts stock on hand, and for cloth it
-          creates the rolls that hold it.
+          You do not have permission to load opening stock.
         </Alert>
       </>
     );
@@ -238,7 +234,7 @@ export default function OpeningStockPage() {
           }
         />
         <Alert kind="success">
-          {done.documentNo} posted — {done.rows.length} line(s), {fmtNum(done.totalQty)} in total.
+          {done.documentNo} posted: {done.rows.length} line(s), {fmtNum(done.totalQty)} in total.
         </Alert>
         <div className="card">
           <TableWrap>
@@ -250,9 +246,9 @@ export default function OpeningStockPage() {
                 {done.rows.map((r) => (
                   <tr key={r.lineNo}>
                     <td>{r.lineNo}</td>
-                    <td><span className="code">{r.itemCode}</span> — {r.description}</td>
+                    <td className="wrap"><span className="code">{r.itemCode}</span> {r.description}</td>
                     {/* Null for a trim, which is held in bulk and has no roll. */}
-                    <td className="code">{r.rollNo ?? '—'}</td>
+                    <td className="code">{r.rollNo ?? '-'}</td>
                     <td className="num">{fmtNum(r.qty)} {r.uom}</td>
                     <td>{r.location}</td>
                   </tr>
@@ -270,12 +266,6 @@ export default function OpeningStockPage() {
   return (
     <>
       <PageHeader title="Opening stock" />
-
-      <Alert kind="info">
-        Stock that was already here when this system started. Everything bought since comes in on a
-        GRN against a purchase order — <strong>this is for what has no order behind it</strong>, and
-        it can be posted only once per stock item.
-      </Alert>
 
       {error && <Alert kind="error">{error}</Alert>}
 
@@ -319,10 +309,10 @@ export default function OpeningStockPage() {
             </Field>
           )}
           <Field
-            label={isTrim ? 'Item, variety, quantity, unit' : 'Fabric type, colour, quantity'}
+            label={isTrim ? 'Item, quantity, unit' : 'Fabric type, color, quantity'}
             hint={
               isTrim
-                ? 'Copy the columns straight out of Excel. The quantity is the first number after the item; anything between is the variety. A header row is ignored.'
+                ? 'Copy the columns straight out of Excel. The quantity is the first number after the item. A header row is ignored.'
                 : 'Copy the three columns straight out of Excel. A header row is ignored.'
             }
           >
@@ -346,8 +336,8 @@ export default function OpeningStockPage() {
               if (!parsed.length) {
                 setError(
                   isTrim
-                    ? 'Nothing in that paste looked like a row — each line needs the item and then a quantity that is a number.'
-                    : 'Nothing in that paste looked like a row — three columns are needed, and the third has to be a number.',
+                    ? 'Nothing in that paste looked like a row. Each line needs the item and then a quantity that is a number.'
+                    : 'Nothing in that paste looked like a row. Three columns are needed, and the third has to be a number.',
                 );
                 return;
               }
@@ -367,7 +357,7 @@ export default function OpeningStockPage() {
           <span>What is on the rack</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
             {filled.length} row(s)
-            {preview ? ` · ${fmtNum(preview.totals.qty)} in total` : ''}
+            {preview ? `, ${fmtNum(preview.totals.qty)} in total` : ''}
           </span>
         </div>
         <TableWrap>
@@ -376,8 +366,7 @@ export default function OpeningStockPage() {
               <tr>
                 <th>#</th>
                 {isTrim ? <th>Item</th> : <th>Fabric type</th>}
-                {isTrim && <th>Variety</th>}
-                <th>Colour</th>
+                <th>Color</th>
                 <th className="num">Qty</th>
                 {isTrim && <th>UOM</th>}
                 <th className="num">Rate</th>
@@ -400,7 +389,7 @@ export default function OpeningStockPage() {
                         <MasterSelect
                           listCode="AccessoriesItem"
                           aria-label="Accessories item"
-                          placeholder="Select item..."
+                          placeholder="Select item…"
                           value={r.accessoriesItem}
                           currentValue={r.accessoriesItem}
                           onChange={(e) => change(r.key, { accessoriesItem: e.target.value })}
@@ -412,24 +401,8 @@ export default function OpeningStockPage() {
                           placeholder="10OZ" onChange={(e) => change(r.key, { fabricType: e.target.value })} />
                       </td>
                     )}
-                    {/* The SAME picker the Style BOM and the purchase order use,
-                        so a variety chosen here lands on the one stock item a
-                        later PO for it resolves to - see VarietySelect. A value
-                        that arrived by paste is kept visible either way. */}
-                    {isTrim && (
-                      <td style={{ minWidth: 170 }}>
-                        <VarietySelect
-                          accessoriesItem={r.accessoriesItem}
-                          aria-label="Variety"
-                          placeholder={r.accessoriesItem ? 'Select variety...' : 'Choose the item first'}
-                          value={r.accessoryType}
-                          currentValue={r.accessoryType}
-                          onChange={(e) => change(r.key, { accessoryType: e.target.value })}
-                        />
-                      </td>
-                    )}
                     <td style={{ minWidth: 160 }}>
-                      <TextInput aria-label="Colour" value={r.color}
+                      <TextInput aria-label="Color" value={r.color}
                         placeholder={isTrim ? 'optional' : 'Black'}
                         onChange={(e) => change(r.key, { color: e.target.value })} />
                     </td>
@@ -443,7 +416,7 @@ export default function OpeningStockPage() {
                         <MasterSelect
                           listCode="UOM"
                           aria-label="UOM"
-                          placeholder="Unit..."
+                          placeholder="Unit…"
                           value={r.uom}
                           currentValue={r.uom}
                           onChange={(e) => change(r.key, { uom: e.target.value })}
@@ -467,7 +440,7 @@ export default function OpeningStockPage() {
                     )}
                     <td style={{ minWidth: 200 }}>
                       {!line ? (
-                        <span className="faint">—</span>
+                        <span className="faint">-</span>
                       ) : bad ? (
                         <span className="badge badge-rejected">{line.problems[0]}</span>
                       ) : (
@@ -500,19 +473,19 @@ export default function OpeningStockPage() {
 
       {filled.length === 0 && <EmptyState title="Nothing to load" hint="Paste the sheet, or type a row." />}
 
-      {busy === 'preview' && <Spinner label="Checking with the server..." />}
+      {busy === 'preview' && <Spinner label="Checking with the server…" />}
 
       {preview && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-header">Checked</div>
           <div className="card-body">
             <p style={{ marginTop: 0 }}>
-              {preview.totals.rows} row(s) · {fmtNum(preview.totals.qty)} in total ·{' '}
+              {preview.totals.rows} row(s), {fmtNum(preview.totals.qty)} in total,{' '}
               {preview.totals.newItems} new stock item(s).
             </p>
             {preview.blockedCount > 0 && (
               <Alert kind="error">
-                {preview.blockedCount} row(s) cannot be posted — see the Checked column. Nothing is
+                {preview.blockedCount} row(s) cannot be posted (see the Checked column). Nothing is
                 posted while any row is refused.
               </Alert>
             )}
@@ -521,7 +494,7 @@ export default function OpeningStockPage() {
             {preview.unvalued > 0 && (
               <Alert kind="warning">
                 {preview.unvalued} row(s) have no rate and will be carried at no value. That is
-                allowed — but it is what the first issue off them will cost.
+                allowed, but it is what the first issue off them will cost.
               </Alert>
             )}
           </div>
@@ -530,7 +503,7 @@ export default function OpeningStockPage() {
 
       <div className="page-actions" style={{ display: 'flex', gap: 8 }}>
         <button type="button" className="btn" onClick={check} disabled={!filled.length || Boolean(busy)}>
-          {busy === 'preview' ? 'Checking...' : 'Check'}
+          {busy === 'preview' ? 'Checking…' : 'Check'}
         </button>
         <button
           type="button"
@@ -539,7 +512,7 @@ export default function OpeningStockPage() {
           disabled={!preview?.canApply || Boolean(busy)}
           title={preview ? undefined : 'Check it first'}
         >
-          {busy === 'apply' ? 'Posting...' : 'Post the opening stock'}
+          {busy === 'apply' ? 'Posting…' : 'Post the opening stock'}
         </button>
       </div>
     </>

@@ -405,21 +405,15 @@ describe('C5 - over-fulfilment is impossible', () => {
     );
   });
 
-  /**
-   * C5's migration rule: mandatory for new rows, silent about the ten fabric
-   * issues that predate the challan.
-   */
-  test('a fabric issue created now must quote a challan line', { skip: skipIfNoDb() }, async () => {
+  /** The cutting challan is no longer required, so neither is a challan line. */
+  test('a fabric issue need not quote a challan line', { skip: skipIfNoDb() }, async () => {
     const [{ exists }] = await prisma.$queryRaw`
       SELECT EXISTS (
         SELECT 1 FROM pg_constraint
          WHERE conname = 'fabric_issues_new_rows_need_challan'
            AND conrelid = 'fabric_issues'::regclass
       ) AS exists`;
-    assert.equal(exists, true, 'the partial CHECK must be present');
-
-    const legacy = await prisma.fabricIssue.count({ where: { cuttingChallanLineId: null } });
-    assert.ok(legacy >= 0, 'legacy issues are permitted to have none');
+    assert.equal(exists, false, 'the challan CHECK was dropped');
   });
 });
 
@@ -643,12 +637,22 @@ describe('C9 - avg_utilisation_per_piece', () => {
     assert.equal(byName.effective_from.is_nullable, 'NO');
   });
 
-  test('a utilisation of zero is refused - a requirement is never silently zero', { skip: skipIfNoDb() }, async () => {
+  // Zero is allowed since migration 20260924000000_style_utilisation_zero_allowed:
+  // it means "sampling has not decided it yet", and the requirement - not the
+  // write - is where a zero is refused (reason NO_UTILISATION).
+  test('a utilisation of zero is accepted - it means "not decided yet"', { skip: skipIfNoDb() }, async () => {
     const line = await prisma.styleBomLine.findFirst({ select: { id: true } });
     if (!line) return;
-    await refusedBy(
-      'style_bom_lines_utilisation_positive',
-      `UPDATE style_bom_lines SET avg_utilisation_per_piece = 0 WHERE id = '${line.id}'`,
+    const rollback = new Error('rollback');
+    await assert.rejects(
+      prisma.$transaction(async (tx) => {
+        await tx.$executeRawUnsafe(
+          `UPDATE style_bom_lines SET avg_utilisation_per_piece = 0 WHERE id = '${line.id}'`,
+        );
+        throw rollback;
+      }),
+      (e) => e === rollback,
+      'the write succeeds, and is rolled back so the seeded line is untouched',
     );
   });
 
@@ -656,7 +660,7 @@ describe('C9 - avg_utilisation_per_piece', () => {
     const line = await prisma.styleBomLine.findFirst({ select: { id: true } });
     if (!line) return;
     await refusedBy(
-      'style_bom_lines_utilisation_positive',
+      'style_bom_lines_utilisation_non_negative',
       `UPDATE style_bom_lines SET avg_utilisation_per_piece = -1 WHERE id = '${line.id}'`,
     );
   });

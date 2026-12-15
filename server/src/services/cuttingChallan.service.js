@@ -123,9 +123,10 @@ const INCLUDE = {
           fabricQtyIssued: true,
           uom: true,
           postedAt: true,
+          issuedToName: true,
           roll: { select: { id: true, rollNo: true } },
         },
-        orderBy: { issueDate: 'asc' },
+        orderBy: [{ issueDate: 'asc' }, { issueNo: 'asc' }],
       },
     },
   },
@@ -204,6 +205,8 @@ function project(challan) {
  * a requirement drawn against nothing.
  */
 async function resolveApprovedPlan(tx, planningId) {
+  // Planning is optional: no plan named, nothing to check.
+  if (!planningId) return null;
   const db = tx ?? prisma;
 
   const plan = await db.planning.findFirst({
@@ -506,7 +509,7 @@ export async function assertLineCanTake(tx, lineId, qty, { excludeIssueId } = {}
 export async function list(query) {
   const {
     page, pageSize, skip, take, orderBy, search, includeDeleted,
-    status, orderId, styleId, planningId, containerNo, openOnly,
+    status, orderId, styleId, planningId, containerNo, openOnly, dateFrom, dateTo,
   } = query;
 
   const where = {
@@ -517,6 +520,7 @@ export async function list(query) {
     ...(planningId ? { planningId } : {}),
     ...(containerNo ? { containerNo } : {}),
     ...(openOnly ? { status: { in: ['PENDING', 'IN_PROGRESS'] } } : {}),
+    ...(dateFrom || dateTo ? { challanDate: { ...(dateFrom ? { gte: new Date(dateFrom) } : {}), ...(dateTo ? { lte: new Date(dateTo) } : {}) } } : {}),
     ...searchFilter(search, SEARCH),
   };
 
@@ -710,10 +714,11 @@ export async function create(input, actor = {}) {
         challanDate,
         orderId: order.id,
         styleId: style.id,
-        planningId: plan.id,
+        planningId: plan?.id ?? null,
         planApprovalId: planApproval?.id ?? null,
-        containerNo: input.containerNo ?? plan.containerNo ?? null,
+        containerNo: input.containerNo ?? plan?.containerNo ?? null,
         requiredBy: input.requiredBy ? new Date(input.requiredBy) : null,
+        issueToName: input.issueToName ?? null,
         remarks: input.remarks ?? null,
         status: 'PENDING',
         createdById: actor.userId ?? null,
@@ -755,7 +760,7 @@ export async function create(input, actor = {}) {
     toStatus: 'DRAFT',
     actor,
     remarks:
-      `Cutting requirement raised against plan ${plan.planNo}: ` +
+      `Cutting requirement raised ${plan ? `against plan ${plan.planNo}` : 'without a plan'}: ` +
       `${challan.lines.length} item(s) for order ${order.orderNo}.`,
   });
 
@@ -809,6 +814,7 @@ export async function update(id, input, actor = {}) {
         ...(input.requiredBy !== undefined
           ? { requiredBy: input.requiredBy ? new Date(input.requiredBy) : null }
           : {}),
+        ...(input.issueToName !== undefined ? { issueToName: input.issueToName } : {}),
         ...(input.remarks !== undefined ? { remarks: input.remarks } : {}),
         updatedById: actor.userId ?? null,
         ...(input.lines
@@ -1066,6 +1072,7 @@ export async function printView(id) {
     challanNo: challan.challanNo,
     challanDate: challan.challanDate,
     requiredBy: challan.requiredBy,
+    issueToName: challan.issueToName ?? null,
     status: challan.status,
     workflowState: challan.workflowState,
     workflowLabel: engine.STATE_LABEL[challan.workflowState],
@@ -1119,6 +1126,19 @@ export async function printView(id) {
       /** The BOM figure this line was measured against, frozen at creation. */
       computedRequirementQty:
         l.computedRequirementQty != null ? D(l.computedRequirementQty).toFixed(4) : null,
+      /**
+       * The rolls issued against this line, roll by roll. The store issues
+       * roll-wise, so "Issued 300" alone cannot be checked against the floor;
+       * the roll numbers can.
+       */
+      issues: (l.fabricIssues ?? []).map((fi) => ({
+        issueNo: fi.issueNo,
+        issueDate: fi.issueDate,
+        rollNo: fi.roll?.rollNo ?? null,
+        qty: D(fi.fabricQtyIssued).toFixed(4),
+        uom: fi.uom,
+        issuedTo: fi.issuedToName ?? null,
+      })),
     })),
 
     /**

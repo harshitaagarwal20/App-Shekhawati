@@ -19,7 +19,7 @@
  * ---------------------------------------------------------------------------
  */
 
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { z } from 'zod';
 import { useAuth } from '../../context/AuthContext.jsx';
@@ -42,6 +42,7 @@ import {
   Spinner,
   TextArea,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import {
   FieldGroup,
@@ -58,10 +59,11 @@ import {
   WorkflowTrail,
 } from '../../components/workflow.jsx';
 import { Detail, DetailGrid } from '../shared/Detail.jsx';
-import { fmtDate, fmtDateTime, fmtNum, todayInput } from '../../utils/format.js';
+import { fmtDate, fmtDateTime, fmtNum, fmtOrder, fmtOrderStyle, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const STATUS_OPTIONS = [
   { value: 'PENDING', label: 'Awaiting decision' },
@@ -83,7 +85,8 @@ export function PlanApprovalList() {
     initialFilters: {
       approvalStatus: '',
       orderId: '',
-      awaitingRectification: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
@@ -129,7 +132,7 @@ export function PlanApprovalList() {
               <TextInput
                 id="pa-search"
                 type="search"
-                placeholder="Search approval no, container, reason..."
+                placeholder="Search approval no, container, reason…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -140,7 +143,7 @@ export function PlanApprovalList() {
             <RecordSelect
               id="pa-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
@@ -157,16 +160,8 @@ export function PlanApprovalList() {
             />
           </Field>
 
-          <div className="field">
-            <label htmlFor="pa-f-rect">Needing action</label>
-            <EnumSelect
-              id="pa-f-rect"
-              options={[{ value: 'true', label: 'Rejected, not yet rectified' }]}
-              placeholder="All"
-              value={list.filters.awaitingRectification ?? ''}
-              onChange={(e) => list.setFilter('awaitingRectification', e.target.value)}
-            />
-          </div>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -188,7 +183,7 @@ export function PlanApprovalList() {
               {list.loading && (
                 <tr>
                   <td colSpan={9} className="loading-row">
-                    <Spinner label="Loading plan approvals..." />
+                    <Spinner label="Loading plan approvals…" />
                   </td>
                 </tr>
               )}
@@ -262,7 +257,7 @@ export function PlanApprovalList() {
 const schema = z.object({
   submittedDate: z.string().min(1, 'Date is required'),
   orderId: z.string().uuid('Choose an order'),
-  containerNo: z.string().optional(),
+  containerNo: z.string().trim().min(1, 'Container No is required').max(40),
   preparedBy: z.string().trim().min(1, 'Who prepared the plan?').max(120),
   submittedTo: z.string().trim().min(1, 'Who is it going to?').max(120),
   planningId: z.string().optional(),
@@ -301,6 +296,18 @@ export function PlanApprovalForm({ rectifying, onSaved, onCancel }) {
     ordersApi.options().then(setOrders).catch(loadFailed(setOrders, 'orders'));
   }, []);
 
+  // Picking the order fills its container in, unless one has been typed.
+  const autoContainer = useRef('');
+  useEffect(() => {
+    if (!orderId || isRectification) return;
+    const auto = orders.find((o) => o.id === orderId)?.containerNo ?? '';
+    const current = form.getValues('containerNo');
+    if (!current || current === autoContainer.current) {
+      form.setValue('containerNo', auto, { shouldDirty: true, shouldValidate: Boolean(auto) });
+    }
+    autoContainer.current = auto;
+  }, [orderId, orders, form, isRectification]);
+
   useEffect(() => {
     if (!orderId) {
       setPlans([]);
@@ -317,7 +324,7 @@ export function PlanApprovalForm({ rectifying, onSaved, onCancel }) {
     (values) => {
       const payload = {
         submittedDate: values.submittedDate,
-        containerNo: values.containerNo || null,
+        containerNo: values.containerNo,
         preparedBy: values.preparedBy,
         submittedTo: values.submittedTo,
         planningId: values.planningId || null,
@@ -340,7 +347,7 @@ export function PlanApprovalForm({ rectifying, onSaved, onCancel }) {
       onDismissBanner={() => setBanner('')}
       busy={busy}
       submitLabel={isRectification ? `Raise version ${rectifying.version + 1}` : 'Submit for approval'}
-      busyLabel="Submitting..."
+      busyLabel="Submitting…"
       onCancel={onCancel}
       footerNote={
         isRectification
@@ -371,19 +378,19 @@ export function PlanApprovalForm({ rectifying, onSaved, onCancel }) {
             label="Order"
             required
             options={orders}
-            getLabel={(o) => `${o.orderNo} — ${o.style?.styleNo ?? ''}`}
-            placeholder="Choose the order..."
+            getLabel={fmtOrderStyle}
+            placeholder="Choose the order…"
             hint={isRectification ? 'Carried over from the rejected version.' : undefined}
           />
           {/* Carried from the plan being submitted. Typed rather than chosen -
               see planning.service.js. */}
-          <RHFInput form={form} name="containerNo" label="Container No" />
+          <RHFInput form={form} name="containerNo" label="Container No" required maxLength={40} />
           <RHFRecordSelect
             form={form}
             name="planningId"
             label="Plan"
             options={plans}
-            getLabel={(p) => `${p.planNo} — ${fmtNum(p.plannedCuttingPcs ?? 0)} pcs`}
+            getLabel={(p) => `${p.planNo}, ${fmtNum(p.plannedCuttingPcs ?? 0)} pcs`}
             disabled={!orderId}
             placeholder={orderId ? 'No plan linked' : 'Choose an order first'}
             noOptionsLabel={
@@ -455,7 +462,7 @@ export function PlanApprovalDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading plan approval..." />
+          <Spinner label="Loading plan approval…" />
         </div>
       </div>
     );
@@ -467,7 +474,7 @@ export function PlanApprovalDetail() {
   return (
     <>
       <PageHeader
-        title={`${a.approvalNo} — version ${a.version}`}
+        title={`${a.approvalNo}, version ${a.version}`}
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/plan-approvals')}>
@@ -475,7 +482,7 @@ export function PlanApprovalDetail() {
             </button>
             {canEdit && editable.canRectify && (
               <button type="button" className="btn btn-primary" onClick={() => setRectifying(true)}>
-                Rectify — raise version {a.version + 1}
+                Rectify: raise version {a.version + 1}
               </button>
             )}
             {canEdit && editable.canRecall && (
@@ -495,8 +502,7 @@ export function PlanApprovalDetail() {
 
       {a.approvalStatus === 'PENDING' && (
         <Alert kind="warning">
-          Version {a.version} is awaiting a decision. Nothing can be cut against this order and
-          container until a version is approved.
+          Version {a.version} is awaiting a decision.
           {canDecide && (
             <span className="row" style={{ marginTop: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog('approve')}>
@@ -520,7 +526,7 @@ export function PlanApprovalDetail() {
           )}
           {a.awaitingRectification && (
             <div style={{ marginTop: 6 }}>
-              This rejection has not been rectified yet. Raising the next version is how it moves on.
+              Not rectified yet.
             </div>
           )}
         </Alert>
@@ -528,8 +534,7 @@ export function PlanApprovalDetail() {
 
       {a.approvalStatus === 'APPROVED' && (
         <Alert kind="success">
-          Approved by {a.approvedByName} on {fmtDate(a.approvedDate)}. Cutting may be issued against
-          it, and this version can never change.
+          Approved by {a.approvedByName} on {fmtDate(a.approvedDate)}.
         </Alert>
       )}
 
@@ -538,8 +543,8 @@ export function PlanApprovalDetail() {
         <div className="card-header">
           <span>Version history</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            {versions.count} version(s) · current is v{versions.currentVersion}
-            {versions.approvedVersion ? ` · v${versions.approvedVersion} approved` : ''}
+            {versions.count} version(s), current is v{versions.currentVersion}
+            {versions.approvedVersion ? `, v${versions.approvedVersion} approved` : ''}
           </span>
         </div>
         <TableWrap>
@@ -641,7 +646,7 @@ export function PlanApprovalDetail() {
 
       {rectifying && (
         <Modal
-          title={`Rectify ${a.approvalNo} — raise version ${a.version + 1}`}
+          title={`Rectify ${a.approvalNo}: raise version ${a.version + 1}`}
           size="wide"
           onClose={() => setRectifying(false)}
         >
@@ -722,7 +727,7 @@ function DecisionDialog({ approval, mode, onCancel, onDone }) {
             onClick={go}
             disabled={busy || (config.needsReason && text.trim().length < 3)}
           >
-            {busy ? 'Working...' : config.confirm}
+            {busy ? 'Working…' : config.confirm}
           </button>
         </>
       }
@@ -732,16 +737,13 @@ function DecisionDialog({ approval, mode, onCancel, onDone }) {
 
         <p style={{ marginTop: 0 }}>
           {approval.order?.orderNo}
-          {approval.containerNo && ` / ${approval.containerNo}`} — version {approval.version},
+          {approval.containerNo && ` / ${approval.containerNo}`}, version {approval.version},
           prepared by {approval.preparedBy}
           {approval.planning && `, plan ${approval.planning.planNo}`}.
         </p>
 
         {mode === 'approve' && (
-          <Alert kind="warning">
-            An approved version is immutable. Cutting can be issued against it from the moment it is
-            approved, so there is no window in which it can be edited afterwards.
-          </Alert>
+          <Alert kind="warning">An approved version cannot be edited.</Alert>
         )}
 
         <Field label={config.needsReason ? 'Reason' : 'Remarks'} required={config.needsReason}>

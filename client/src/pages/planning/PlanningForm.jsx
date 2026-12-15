@@ -12,6 +12,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { orders as ordersApi, plannings as planningsApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   EnumSelect,
   Field,
   MasterSelect,
@@ -20,9 +21,18 @@ import {
   TextArea,
   TextInput,
 } from '../../components/ui.jsx';
-import { CeilingNote, UnitAllocationTable, fmtQty } from './planningShared.jsx';
+import {
+  CeilingNote,
+  FabricCoverNote,
+  FabricStockPanel,
+  UnitAllocationTable,
+  departmentUsesUnit,
+  fmtQty,
+} from './planningShared.jsx';
 import { loadFailed, reportLoadFailure } from '../../services/loadFailures.js';
 import TableWrap from '../../components/TableWrap.jsx';
+import { fmtOrderStyle, todayInput } from '../../utils/format.js';
+import { useDraft, useKeepDraft, useRemountKey } from '../../hooks/useDraft.js';
 
 /**
  * What the one allotment column is called, per department.
@@ -44,15 +54,15 @@ const DEPARTMENT_OPTIONS = [
   { value: 'CUTTING', label: 'Cutting' },
   { value: 'STITCHING', label: 'Stitching' },
   { value: 'IRON', label: 'Iron' },
-  /* Called DISPATCH by the office. The stored value stays SHIPPING - it is
-     what every existing plan holds, and renaming stored data to change a word
-     on screen is how one thing ends up with two names. */
-  { value: 'SHIPPING', label: 'Dispatch' },
   /**
    * C14 - a packing PLAN. This system records no packing work and has no table
    * that could; the department names who owns the plan, not who does the job.
    */
   { value: 'PACKING', label: 'Packing' },
+  /* Called DISPATCH by the office. The stored value stays SHIPPING - it is
+     what every existing plan holds, and renaming stored data to change a word
+     on screen is how one thing ends up with two names. */
+  { value: 'SHIPPING', label: 'Dispatch' },
 ];
 
 const LINE_STATUS_OPTIONS = [
@@ -62,7 +72,8 @@ const LINE_STATUS_OPTIONS = [
   { value: 'ON_HOLD', label: 'On Hold' },
 ];
 
-const today = () => new Date().toISOString().slice(0, 10);
+// Kolkata's calendar date, not UTC's - before 05:30 IST those differ by a day.
+const today = todayInput;
 const asDateInput = (v) => (v ? String(v).slice(0, 10) : '');
 
 const blankLine = () => ({
@@ -105,19 +116,26 @@ const isUntouched = (rows) =>
 function toPayloadLine(l, planDepartment) {
   return {
     lineDate: l.lineDate,
-    // Only a stitching plan is split by unit; see `usesUnit` below.
-    unit: planDepartment === 'STITCHING' ? l.unit || null : null,
+    // Only cutting and stitching plans are split by unit; see `departmentUsesUnit`.
+    unit: departmentUsesUnit(planDepartment) ? l.unit || null : null,
     deliverableSize: l.deliverableSize === '' ? null : String(l.deliverableSize),
     status: l.status || 'PENDING',
     remark: l.remark || null,
   };
 }
 
-export default function PlanningForm({ plan, onSaved, onCancel }) {
+/** Remounted blank when its draft is discarded - see useDraft. */
+export default function PlanningForm(props) {
+  const [round, remount] = useRemountKey();
+  return <PlanningFormFields key={round} {...props} onDiscardDraft={remount} />;
+}
+
+function PlanningFormFields({ plan, onSaved, onCancel, onDiscardDraft }) {
   const isNew = !plan;
+  const draft = useDraft('planning', { enabled: isNew, onDiscard: onDiscardDraft });
 
   const [header, setHeader] = useState(() =>
-    isNew
+    draft.initial?.header ?? (isNew
       ? {
           orderId: '',
           // Which style of the order this plan is for. An order carries a line
@@ -135,11 +153,11 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
           containerNo: plan.containerNo ?? '',
           planDate: asDateInput(plan.planDate),
           remarks: plan.remarks ?? '',
-        },
+        }),
   );
 
   const [lines, setLines] = useState(() =>
-    isNew || !plan.lines?.length
+    draft.initial?.lines ?? (isNew || !plan.lines?.length
       ? [blankLine()]
       : plan.lines.map((l) => ({
           key: l.id,
@@ -155,17 +173,22 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
           fabricUom: l.fabricUom ?? 'Mtrs',
           status: l.status ?? 'PENDING',
           remark: l.remark ?? '',
-        })),
+        }))),
   );
+
+  useKeepDraft(draft, { header, lines });
 
   const [orderOptions, setOrderOptions] = useState(null);
   const [orderInfo, setOrderInfo] = useState(null);
+  const [fabricStock, setFabricStock] = useState(null);
   const [preview, setPreview] = useState(null);
   const [previewing, setPreviewing] = useState(false);
   const [serverError, setServerError] = useState('');
   const [saving, setSaving] = useState(false);
 
   const setField = (k) => (e) => setHeader((h) => ({ ...h, [k]: e.target.value }));
+  /** The container last filled in from an order, so a typed one is never replaced. */
+  const autoContainer = useRef('');
 
   useEffect(() => {
     ordersApi.options().then(setOrderOptions).catch(loadFailed(setOrderOptions, 'orders'));
@@ -200,6 +223,28 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
       cancelled = true;
     };
   }, [header.orderId, isNew, plan?.id]);
+
+  // What the store holds for the chosen style - read once the style is picked,
+  // because the planning flow starts from what fabric there is.
+  useEffect(() => {
+    if (!header.orderId || !header.orderLineId) {
+      setFabricStock(null);
+      return undefined;
+    }
+    let cancelled = false;
+    setFabricStock(null);
+    planningsApi
+      .fabricStock({ orderId: header.orderId, orderLineId: header.orderLineId })
+      .then((r) => { if (!cancelled) setFabricStock(r); })
+      .catch((err) => {
+        if (cancelled) return;
+        reportLoadFailure('the fabric stock', err);
+        setFabricStock(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [header.orderId, header.orderLineId]);
 
   /** The line the planner has chosen, with its own ceiling. */
   /*
@@ -284,9 +329,9 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
 
   /* Which column the allotment grid shows, and which one is sent. */
   const isCutting = header.planDepartment === 'CUTTING';
-  /* Only stitching is split across units; the other floors are one place.
-     Mirrors departmentUsesUnit in planning.service.js. */
-  const usesUnit = header.planDepartment === 'STITCHING';
+  /* Cutting is done line-wise and stitching on those lines; the other floors
+     are one place. */
+  const usesUnit = departmentUsesUnit(header.planDepartment);
   const completeLines = useMemo(() => lines.filter(isComplete), [lines]);
 
   /*
@@ -375,6 +420,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
     setServerError('');
 
     if (!header.orderId) return setServerError('Pick the order this plan is for.');
+    if (!header.containerNo?.trim()) return setServerError('Enter the Container No.');
     if (!header.orderLineId) return setServerError('Pick which style of the order this plan covers.');
     if (completeLines.length === 0) {
       return setServerError('Add at least one allotment line with a date and a deliverable size.');
@@ -385,7 +431,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
       // to the one style of it the plan was raised for.
       ...(isNew ? { orderId: header.orderId, orderLineId: header.orderLineId } : {}),
       planDepartment: header.planDepartment,
-      containerNo: header.containerNo || null,
+      containerNo: header.containerNo.trim(),
       planDate: header.planDate,
       remarks: header.remarks || null,
       lines: completeLines.map((l) => toPayloadLine(l, header.planDepartment)),
@@ -396,6 +442,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
       const saved = isNew
         ? await planningsApi.create(payload)
         : await planningsApi.update(plan.id, payload);
+      draft.clear();
       onSaved(saved, isNew);
     } catch (err) {
       setServerError(err.message);
@@ -415,8 +462,6 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
         {preview?.violation && <Alert kind="error">{preview.violation}</Alert>}
 
         <div className="form-grid">
-          <div className="fieldset-title">Plan header</div>
-
           <Field
             label="Order No"
             required
@@ -429,21 +474,29 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
               loading={orderOptions === null}
               disabled={!isNew}
               getValue={(o) => o.id}
-              getLabel={(o) => `${o.orderNo} - ${o.style?.styleNo ?? ''} (${fmtQty(o.orderQty)} pcs)`}
-              placeholder="Select order..."
+              getLabel={(o) => `${fmtOrderStyle(o)} (${fmtQty(o.orderQty)} pcs)`}
+              placeholder="Select order…"
               value={header.orderId}
               onChange={(e) => {
                 // A different order means a different set of styles, so the
                 // chosen one cannot survive the change.
                 const orderId = e.target ? e.target.value : e;
-                setHeader((h) => ({ ...h, orderId, orderLineId: '' }));
+                // The order's container, unless one has been typed.
+                const auto = (orderOptions ?? []).find((o) => o.id === orderId)?.containerNo ?? '';
+                setHeader((h) => ({
+                  ...h,
+                  orderId,
+                  orderLineId: '',
+                  containerNo: !h.containerNo || h.containerNo === autoContainer.current ? auto : h.containerNo,
+                }));
+                autoContainer.current = auto;
               }}
             />
           </Field>
 
           {/*
             WHICH STYLE THIS PLAN IS FOR.
-            An order carries a line per style / colour / size and planning is
+            An order carries a line per style / color / size and planning is
             done style by style, so the plan names one of them. Its quantity and
             its ceiling come from that line - not from the order total, which on
             a multi-style order belongs to every style at once.
@@ -474,7 +527,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
                 + ` - ${fmtQty(l.orderQty)} pcs`
                 + (Number(l.plannedQty) > 0 ? ` (${fmtQty(l.plannedQty)} planned)` : '')
               }
-              placeholder="Select style..."
+              placeholder="Select style…"
               value={header.orderLineId}
               onChange={setField('orderLineId')}
             />
@@ -499,7 +552,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
             never used again, so the list could only ever grow into a thousand
             dead entries with the one needed today missing from it.
           */}
-          <Field label="Container No" htmlFor="pl-container">
+          <Field label="Container No" required htmlFor="pl-container">
             <TextInput
               id="pl-container"
               value={header.containerNo}
@@ -551,9 +604,11 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
             </>
           )}
 
-          <Field label="Remarks" className="span-2" htmlFor="pl-remarks">
-            <TextArea id="pl-remarks" rows={2} value={header.remarks} onChange={setField('remarks')} />
-          </Field>
+          <CollapsibleField className="span-2">
+            <Field label="Remarks" htmlFor="pl-remarks">
+              <TextArea id="pl-remarks" rows={2} value={header.remarks} onChange={setField('remarks')} />
+            </Field>
+          </CollapsibleField>
         </div>
 
         {/* What is already planned on this STYLE, so a clash is visible before
@@ -564,9 +619,12 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
             Already planned on {chosenLine.style?.styleNo}:{' '}
             {chosenLine.plans
               .map((d) => `${d.planDepartment} (${d.planNo}, ${fmtQty(d.plannedQty)} pcs, ${d.state.toLowerCase()})`)
-              .join(' · ')}
+              .join(', ')}
           </p>
         )}
+
+        {/* What the store holds for this style, before anything is allotted. */}
+        {fabricStock && <FabricStockPanel stock={fabricStock} />}
 
         {/* --- The allotment grid: Excel "Planning" ------------------------ */}
         {/* A CUTTING PLAN ALLOTS FABRIC.
@@ -679,7 +737,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
           <button type="button" className="btn btn-sm" onClick={addLine}>
             Add line
           </button>
-          {previewing && <Spinner label="Checking against the order..." />}
+          {previewing && <Spinner label="Checking against the order…" />}
         </div>
 
         {/* --- Everything below is the server's arithmetic, not the browser's */}
@@ -689,6 +747,7 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
               Allocation <span className="faint">&mdash; calculated by the server</span>
             </div>
             <CeilingNote allocation={allocation} />
+            {isCutting && <FabricCoverNote cover={preview.fabricCover} stock={fabricStock} />}
             {preview.unitAllocation?.length > 0 && (
               <>
                 <div className="fieldset-title" style={{ marginTop: 12 }}>
@@ -702,11 +761,16 @@ export default function PlanningForm({ plan, onSaved, onCancel }) {
       </div>
 
       <div className="modal-footer">
+        {draft.restored && (
+          <button type="button" className="btn btn-ghost draft-discard" onClick={draft.discard} disabled={saving}>
+            Discard draft
+          </button>
+        )}
         <button type="button" className="btn" onClick={onCancel} disabled={saving}>
           Cancel
         </button>
         <button type="submit" className="btn btn-primary" disabled={saving || blocked}>
-          {saving ? 'Saving...' : blocked ? 'Over the permitted quantity' : isNew ? 'Create plan' : 'Save changes'}
+          {saving ? 'Saving…' : blocked ? 'Over the permitted quantity' : isNew ? 'Create plan' : 'Save changes'}
         </button>
       </div>
     </form>
@@ -717,7 +781,7 @@ function Detail({ label, value, mono, hint }) {
   return (
     <div className="field">
       <label>{label}</label>
-      <div className={mono ? 'mono' : ''} style={{ paddingTop: 2 }}>
+      <div className={`detail-value${mono ? ' mono' : ''}`}>
         {value || <span className="faint">-</span>}
       </div>
       {hint && <span className="hint">{hint}</span>}

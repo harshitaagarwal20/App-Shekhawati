@@ -13,6 +13,9 @@
 
 import { forwardRef, useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { useNavigate } from 'react-router-dom';
+import { useAuth } from '../context/AuthContext.jsx';
+import { useBodyScrollLock } from '../hooks/useBodyScrollLock.js';
 import { invalidateMasterList, useMasterList } from '../hooks/useMasterList.js';
 import { purchaseOrders as poApi } from '../services/erp.js';
 import { Combobox } from './Combobox.jsx';
@@ -66,6 +69,48 @@ export function StatusBadge({ status }) {
     COMPLETED: 'badge-approved',
     ON_HOLD: 'badge-pending',
     CANCELLED: 'badge-inactive',
+    // Inward inspection of a fabric roll.
+    PASSED: 'badge-approved',
+    FAILED: 'badge-rejected',
+    // A cutting challan's stitched pieces coming back to ironing.
+    NOT_RECEIVED: 'badge-inactive',
+    PARTIALLY_RECEIVED: 'badge-info',
+    CLOSED: 'badge-approved',
+    // A bag in the Alteration Unit (CLOSED and CANCELLED above).
+    OPEN: 'badge-pending',
+    // A Phase 3 pending reject, moved into the Alteration Unit.
+    TRANSFERRED: 'badge-info',
+    // An Inline QC defect, dealt with by the person informed (OPEN above).
+    RESOLVED: 'badge-approved',
+    // A buyer order, as Dispatch leaves it.
+    PARTIALLY_SHIPPED: 'badge-info',
+    SHIPPED: 'badge-approved',
+    // A dispatch (PENDING above).
+    DISPATCHED: 'badge-info',
+    DELIVERED: 'badge-approved',
+    // The inventory reports. The normal state is neutral, so the
+    // exceptions are what catches the eye.
+    IN_STOCK: 'badge-inactive',
+    BELOW_REORDER: 'badge-pending',
+    SHORT_FOR_ORDERS: 'badge-pending',
+    OUT_OF_STOCK: 'badge-rejected',
+    NOT_MOVING: 'badge-pending',
+    INWARD: 'badge-info',
+    OUTWARD: 'badge-inactive',
+    PACKED: 'badge-pending',
+    AWAITING_DISPATCH: 'badge-pending',
+    IN_TRANSIT: 'badge-info',
+    OVERDUE: 'badge-rejected',
+    DELIVERED_LATE: 'badge-rejected',
+    ON_TRACK: 'badge-inactive',
+    DELAYED: 'badge-rejected',
+    ON_TIME: 'badge-approved',
+    LATE: 'badge-rejected',
+    OVER_ALLOWANCE: 'badge-rejected',
+    UNALLOCATED: 'badge-inactive',
+    PARTIALLY_ALLOCATED: 'badge-pending',
+    ALLOCATED: 'badge-info',
+    LOADED: 'badge-info',
   };
   const label = String(status ?? '').replace(/_/g, ' ');
   return <span className={`badge ${map[status] ?? 'badge-inactive'}`}>{label || '-'}</span>;
@@ -98,19 +143,65 @@ export function PageHeader({ title, actions }) {
   );
 }
 
+/**
+ * Two registers that share one sidebar link, as tabs under the page heading -
+ * Stitching / Printing after stitching, External QC / Rejected Register.
+ *
+ * Each tab is its own route, so a link or a reload lands on the right one. A
+ * tab the user may not open is left out, and with only one left there is
+ * nothing to choose between, so no strip is drawn at all.
+ *
+ * @param {string} active  the `key` of the tab being shown
+ * @param {Array}  tabs    `{ key, label, to, permission? }`
+ */
+export function ViewTabs({ active, tabs }) {
+  const navigate = useNavigate();
+  const { can } = useAuth();
+  const shown = tabs.filter((t) => !t.permission || can(t.permission));
+  if (shown.length < 2) return null;
+  return (
+    <div className="hourly-mode" role="tablist">
+      {shown.map(({ key, label, to }) => (
+        <button
+          key={key}
+          type="button"
+          role="tab"
+          aria-selected={active === key}
+          className={`btn ${active === key ? 'btn-primary' : ''}`}
+          onClick={() => navigate(to)}
+        >
+          {label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
 // --- Form primitives -------------------------------------------------------
 
 export function Field({ label, required, error, hint, htmlFor, children, className = '' }) {
+  /*
+   * In a dialog the hint is an (i) beside the label rather than a line under
+   * the control: a sentence under one field lengthens its cell and breaks the
+   * row rhythm of the whole form. Elsewhere the line stays - see .field-info
+   * and .field-hint in styles.css.
+   */
+  const info = label && hint && !error && typeof hint === 'string';
   return (
     <div className={`field ${className}`}>
       {label && (
         <label htmlFor={htmlFor}>
           {label}
           {required && <span className="req">*</span>}
+          {info && (
+            <span className="field-info" tabIndex={0} role="img" aria-label={hint} data-tip={hint}>
+              i
+            </span>
+          )}
         </label>
       )}
       {children}
-      {hint && !error && <span className="hint">{hint}</span>}
+      {hint && !error && <span className={info ? 'hint field-hint' : 'hint'}>{hint}</span>}
       {error && <span className="err">{error}</span>}
     </div>
   );
@@ -155,13 +246,70 @@ export const TextArea = forwardRef(function TextArea({ error, ...props }, ref) {
   return <textarea ref={ref} aria-invalid={error ? 'true' : undefined} {...props} />;
 });
 
+/*
+ * FOLDED PARTS OF A FORM.
+ *
+ * Native <details>, so whatever is inside stays mounted while folded:
+ * react-hook-form keeps its registrations, a value already there is still
+ * submitted, and nothing has to be lifted out to survive a toggle.
+ *
+ * A fold never hides a problem. After every render it opens itself if a field
+ * inside shows an error (Field renders `.err`), and - for a single optional
+ * box like Remarks - if that box already holds something. It only ever opens:
+ * clearing the box does not fold it away from under the cursor.
+ * focusFirstError() also opens it, so a refused field can take focus.
+ */
+function useFoldOpener({ open, openWhenFilled }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || el.open) return;
+    const filled =
+      openWhenFilled &&
+      [...el.querySelectorAll('textarea, input:not([type=hidden])')].some((i) => i.value);
+    if (open || filled || el.querySelector('.err')) el.open = true;
+  });
+  return ref;
+}
+
+/**
+ * A titled section of optional fields, folded by default. `summary` says what
+ * is inside without opening it - e.g. the values already filled in.
+ */
+export function CollapsibleSection({ title, summary, open = false, children }) {
+  const ref = useFoldOpener({ open });
+  return (
+    <details ref={ref} className="form-fold span-2">
+      <summary className="fieldset-title">
+        {title}
+        {summary && <span className="faint"> &mdash; {summary}</span>}
+      </summary>
+      <div className="form-grid">{children}</div>
+    </details>
+  );
+}
+
+/**
+ * One optional box - Remarks - shown as a "+ Add remarks" link until wanted.
+ * Once opened the link goes and the field reads exactly as it did before.
+ */
+export function CollapsibleField({ label = 'Remarks', className = '', children }) {
+  const ref = useFoldOpener({ openWhenFilled: true });
+  return (
+    <details ref={ref} className={`field-fold ${className}`}>
+      <summary className="btn-link">+ Add {label.toLowerCase()}</summary>
+      {children}
+    </details>
+  );
+}
+
 /**
  * A select whose options come from a plain array. Use this only for
  * non-business enumerations (sort direction, page size, workflow enums that are
  * fixed in the schema). Business dropdowns must use MasterSelect.
  */
 export const EnumSelect = forwardRef(function EnumSelect(
-  { error, options, placeholder = 'Select...', includeBlank = true, ...props },
+  { error, options, placeholder = 'Select…', includeBlank = true, ...props },
   ref,
 ) {
   return (
@@ -184,12 +332,12 @@ export const EnumSelect = forwardRef(function EnumSelect(
  * @param {string} listCode  A Master List code, e.g. 'ColorCode', 'UOM'
  */
 export const MasterSelect = forwardRef(function MasterSelect(
-  { listCode, error, placeholder = 'Select...', includeBlank = true, currentValue, filter, ...props },
+  { listCode, error, placeholder = 'Select…', includeBlank = true, currentValue, filter, ...props },
   ref,
 ) {
   const { values: all, loading, error: loadError } = useMasterList(listCode);
-  // `filter` narrows one list by another choice on the form - the varieties of
-  // the accessories item picked beside it. See VarietySelect.
+  // `filter` narrows the list for one form - Stationery is not offered on a
+  // style BOM, say.
   const values = filter ? all.filter(filter) : all;
 
   // A record may hold a value that has since been deactivated. Keep showing it
@@ -208,33 +356,6 @@ export const MasterSelect = forwardRef(function MasterSelect(
       placeholder={loadError ? 'List unavailable' : placeholder}
       includeBlank={includeBlank}
       emptyLabel={loadError ? 'List unavailable' : 'No match'}
-      {...props}
-    />
-  );
-});
-
-/**
- * The Variety of an accessory: only the varieties of the item chosen beside it.
- *
- * Each AccessoryVariety value names its item in `attributes.item`, so picking
- * Button offers "4-hole horn 18L" and never "#5 metal 20cm". A value tagged
- * with no item fits every item. Until an item is chosen there is nothing to
- * offer, and the box says so rather than showing an empty list.
- *
- * The same component on every screen - Style BOM, quotation, PO - so a
- * variety reads identically wherever it is chosen and lands on one stock item.
- */
-export const VarietySelect = forwardRef(function VarietySelect(
-  { accessoriesItem, placeholder, disabled, ...props },
-  ref,
-) {
-  return (
-    <MasterSelect
-      ref={ref}
-      listCode="AccessoryVariety"
-      filter={(v) => !v.attributes?.item || v.attributes.item === accessoriesItem}
-      placeholder={accessoriesItem ? (placeholder ?? 'Select variety...') : 'Choose the item first'}
-      disabled={!accessoriesItem || disabled}
       {...props}
     />
   );
@@ -292,7 +413,7 @@ export const StationerySelect = forwardRef(function StationerySelect(
             }}
           />
           <button type="button" className="btn btn-sm btn-primary" disabled={busy || !draft.trim()} onClick={add}>
-            {busy ? 'Adding...' : 'Add'}
+            {busy ? 'Adding…' : 'Add'}
           </button>
           <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setAdding(false)}>
             Cancel
@@ -313,7 +434,7 @@ export const StationerySelect = forwardRef(function StationerySelect(
           name={name}
           onChange={onChange}
           disabled={disabled}
-          placeholder="Select stationery..."
+          placeholder="Select stationery…"
           {...props}
         />
       </div>
@@ -329,7 +450,7 @@ export const StationerySelect = forwardRef(function StationerySelect(
 
 /** Select backed by a record master's /options endpoint (Buyer, Vendor, ...). */
 export const RecordSelect = forwardRef(function RecordSelect(
-  { options = [], getValue = (o) => o.id, getLabel = (o) => o.name, error, placeholder = 'Select...', loading, ...props },
+  { options = [], getValue = (o) => o.id, getLabel = (o) => o.name, error, placeholder = 'Select…', loading, ...props },
   ref,
 ) {
   return (
@@ -350,18 +471,14 @@ export const RecordSelect = forwardRef(function RecordSelect(
 
 export function Modal({ title, onClose, children, footer, size = '' }) {
   const boxRef = useRef(null);
+  useBodyScrollLock();
 
   useEffect(() => {
     const onKey = (e) => {
       if (e.key === 'Escape') onClose?.();
     };
     document.addEventListener('keydown', onKey);
-    const { overflow } = document.body.style;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = overflow;
-    };
+    return () => document.removeEventListener('keydown', onKey);
   }, [onClose]);
 
   /*
@@ -455,7 +572,7 @@ export function ConfirmDialog({ title, message, confirmLabel = 'Confirm', danger
             onClick={onConfirm}
             disabled={busy}
           >
-            {busy ? 'Working...' : confirmLabel}
+            {busy ? 'Working…' : confirmLabel}
           </button>
         </>
       }
@@ -538,14 +655,23 @@ export function DropdownMenu({ trigger, children, label, align = 'right', menuCl
       if (btnRef.current?.contains(e.target) || menuRef.current?.contains(e.target)) return;
       setOpen(false);
     }
+    /*
+     * Escape closes the menu, not the screen - the rule Combobox follows. A
+     * MultiSelect inside a Modal (the Inline QC defects) shut the whole form
+     * on Escape, because Modal also listens on the document. Caught in the
+     * CAPTURE phase and stopped there, it never reaches Modal's listener.
+     */
     function onKeyDown(e) {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key !== 'Escape') return;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      setOpen(false);
     }
     document.addEventListener('mousedown', onPointerDown);
-    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('keydown', onKeyDown, true);
     return () => {
       document.removeEventListener('mousedown', onPointerDown);
-      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('keydown', onKeyDown, true);
     };
   }, [open]);
 
@@ -589,7 +715,7 @@ export function MultiSelect({
   options = [],
   selected = [],
   onChange,
-  placeholder = 'Select...',
+  placeholder = 'Select…',
   emptyLabel = 'Nothing to choose from',
   id,
 }) {
@@ -799,25 +925,32 @@ export function SortableTh({ field, label, sortBy, sortDir, onSort, className = 
   );
 }
 
+/**
+ * The last cell of a list's filter row: back to the unfiltered list in one
+ * click. Drawn only while a search or filter is set, so a fresh list carries
+ * no button that would do nothing.
+ */
+export function ClearFilters({ list }) {
+  if (!list.filtersActive) return null;
+  return (
+    <button type="button" className="btn btn-ghost btn-sm" onClick={list.clearFilters}>
+      Clear filters
+    </button>
+  );
+}
+
 export function Pagination({ meta, page, pageSize, onPage, onPageSize }) {
   const pageCount = meta.pageCount ?? 0;
   const from = meta.total === 0 ? 0 : (page - 1) * pageSize + 1;
   const to = Math.min(page * pageSize, meta.total ?? 0);
 
   /*
-   * NOTHING TO PAGE THROUGH, NOTHING TO SHOW.
-   *
-   * A register that fits on one page was still drawing the whole apparatus:
-   * a rows-per-page selector, First, Prev, "Page 1 of 1", Next, Last. On an
-   * empty screen that read as "No records" followed by five controls for
-   * moving between pages that do not exist - and on a phone it is a block of
-   * chrome taller than the emptiness it is explaining.
-   *
-   * The count stays either way. "No records" and "Showing 1-7 of 7" are the
-   * answer to a question somebody asked; the pager is machinery for a problem
-   * they do not have until the list outgrows a page.
+   * THE PAGER SHOWS WHENEVER THERE ARE ROWS - even when they fit on one page,
+   * so the rows-per-page choice and the page position are always where people
+   * expect them. Only an empty register drops it: "No records" followed by
+   * controls for moving between pages that do not exist says nothing.
    */
-  const paged = pageCount > 1;
+  const paged = (meta.total ?? 0) > 0;
 
   return (
     <div className="pagination">
@@ -833,7 +966,8 @@ export function Pagination({ meta, page, pageSize, onPage, onPageSize }) {
             onChange={(e) => onPageSize(Number(e.target.value))}
             style={{ width: 'auto' }}
           >
-            {[10, 25, 50, 100].map((n) => (
+            {/* 20 is the default everywhere; a size already in a link stays offered. */}
+            {[...new Set([20, 50, 100, pageSize])].sort((a, b) => a - b).map((n) => (
               <option key={n} value={n}>
                 {n}
               </option>

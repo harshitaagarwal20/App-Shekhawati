@@ -28,12 +28,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
-import { fmtDate, fmtEnum, fmtNum } from '../../utils/format.js';
+import { Detail, DetailSection, DetailSections, DocTitle, Figure, Figures, TraceChain } from '../shared/Detail.jsx';
+import { fmtDate, fmtEnum, fmtNum, fmtOrder, fmtVendor } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const PURPOSES = ['CUTTING', 'DYEING', 'PRINTING', 'STITCHING', 'RETURN', 'SAMPLING', 'OTHER'].map(
   (v) => ({ value: v, label: fmtEnum(v) }),
@@ -52,12 +54,13 @@ const COLUMNS = [
   { key: 'date', label: 'Date' },
   { key: 'roll', label: 'Roll' },
   { key: 'fabric', label: 'Fabric' },
-  { key: 'colour', label: 'Colour', optional: true },
+  { key: 'colour', label: 'Color', optional: true },
   { key: 'purpose', label: 'Purpose', optional: true },
   { key: 'qtyIssued', label: 'Qty Issued' },
   { key: 'order', label: 'Order', optional: true },
   { key: 'style', label: 'Style', optional: true },
   { key: 'issuedBy', label: 'Issued by', optional: true },
+  { key: 'issuedTo', label: 'Issued to', optional: true },
   { key: 'destination', label: 'Destination', optional: true },
   { key: 'status', label: 'Status' },
 ];
@@ -71,7 +74,7 @@ export function FabricIssueList() {
   const list = useResourceList((params) => fiApi.list(params), {
     defaultSort: 'issueDate',
     defaultDir: 'desc',
-    initialFilters: { purpose: '', orderId: '', vendorId: '' },
+    initialFilters: { purpose: '', orderId: '', vendorId: '', dateFrom: '', dateTo: '' },
   });
 
   const [orderOptions, setOrderOptions] = useState([]);
@@ -116,7 +119,7 @@ export function FabricIssueList() {
               <TextInput
                 id="fi-search"
                 type="search"
-                placeholder="Search issue no, fabric, colour, issuer..."
+                placeholder="Search issue or batch no, fabric, color, issuer…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -137,7 +140,7 @@ export function FabricIssueList() {
             <RecordSelect
               id="fi-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
@@ -148,12 +151,14 @@ export function FabricIssueList() {
             <RecordSelect
               id="fi-f-vendor"
               options={vendorOptions}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
             />
           </Field>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -164,12 +169,13 @@ export function FabricIssueList() {
                 <SortableTh field="issueDate" label="Date" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
                 <th>Roll</th>
                 <th>Fabric</th>
-                {cols.show('colour') && <th>Colour</th>}
+                {cols.show('colour') && <th>Color</th>}
                 {cols.show('purpose') && <SortableTh field="purpose" label="Purpose" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />}
                 <SortableTh field="fabricQtyIssued" label="Qty Issued" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />
                 {cols.show('order') && <th>Order</th>}
                 {cols.show('style') && <th>Style</th>}
                 {cols.show('issuedBy') && <th>Issued by</th>}
+                {cols.show('issuedTo') && <th>Issued to</th>}
                 {cols.show('destination') && <th>Destination</th>}
                 <SortableTh field="status" label="Status" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
                 <ColumnMenu {...cols} />
@@ -179,7 +185,7 @@ export function FabricIssueList() {
               {list.loading && (
                 <tr>
                   <td colSpan={cols.colSpan} className="loading-row">
-                    <Spinner label="Loading issues..." />
+                    <Spinner label="Loading issues…" />
                   </td>
                 </tr>
               )}
@@ -198,7 +204,10 @@ export function FabricIssueList() {
                     key={f.id}
                     onClick={() => navigate(`/fabric-issues/${f.id}`)}
                   >
-                    <td className="code">{f.issueNo}</td>
+                    <td className="code">
+                      {f.issueNo}
+                      {f.batchNo && <div className="faint">{f.batchNo}</div>}
+                    </td>
                     <td className="nowrap">{fmtDate(f.issueDate)}</td>
                     <td className="code">{f.roll?.rollNo ?? '-'}</td>
                     <td>{f.fabricName ?? f.roll?.fabricName ?? '-'}</td>
@@ -211,6 +220,7 @@ export function FabricIssueList() {
                     {cols.show('order') && <td className="code">{f.order?.orderNo ?? '-'}</td>}
                     {cols.show('style') && <td className="code">{f.style?.styleNo ?? '-'}</td>}
                     {cols.show('issuedBy') && <td>{f.issuedByName}</td>}
+                    {cols.show('issuedTo') && <td>{f.issuedToName ?? '-'}</td>}
                     {cols.show('destination') && <td>{f.destination}</td>}
                     <td>
                       <StatusBadge status={f.status} />
@@ -276,19 +286,20 @@ export function FabricIssueDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading issue..." />
+          <Spinner label="Loading issue…" />
         </div>
       </div>
     );
   }
   if (!issue) return <Alert kind="error">{error || 'Fabric issue not found'}</Alert>;
 
-  const { movements, jobWorks, cuttingIssues } = issue;
+  const { movements, jobWorks, cuttingIssues, batch = [] } = issue;
+  const batchTotal = batch.reduce((sum, b) => sum + Number(b.fabricQtyIssued || 0), 0);
 
   return (
     <>
       <PageHeader
-        title={`Fabric Issue ${issue.issueNo}`}
+        title={<DocTitle no={issue.issueNo} badge={fmtEnum(issue.purpose)} />}
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/fabric-issues')}>
@@ -297,6 +308,7 @@ export function FabricIssueDetail() {
             {can('FABRIC_ISSUE.EXPORT') && (
               <button type="button" className="btn" onClick={() => navigate(`/print/fabric-issue/${issue.id}`)}>
                 {issue.purpose === 'DYEING' || issue.purpose === 'PRINTING' ? 'Print challan' : 'Print'}
+                {batch.length > 1 && ` (all ${batch.length} rolls)`}
               </button>
             )}
           </>
@@ -325,42 +337,104 @@ export function FabricIssueDetail() {
       />
 
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Issue</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="Issue No" value={issue.issueNo} mono />
-            <Detail label="Date" value={fmtDate(issue.issueDate)} />
-            <Detail label="Roll No" value={issue.roll?.rollNo} mono />
-            <Detail label="Fabric name" value={issue.fabricName} />
-            <Detail label="Colour" value={issue.colorCode} />
-            <Detail label="Purpose" value={fmtEnum(issue.purpose)} />
-            <Detail label="Order No" value={issue.order?.orderNo} mono />
-            <Detail label="Style No" value={issue.style?.styleNo} mono />
-            <Detail
-              label="Issued by"
-              value={issue.issuedByName}
-              sub={issue.issuedByEmployee?.designation}
-            />
-            <Detail label="Job worker" value={issue.vendor?.vendorName} />
-            <Detail label="From location" value={issue.location} />
-            <Detail
-              label="Stock item"
-              value={issue.inventoryItem?.itemCode}
-              sub={issue.inventoryItem?.description}
-              mono
-            />
-            {issue.remarks && <Detail label="Remarks" value={issue.remarks} className="span-2" />}
-          </DetailGrid>
+      <Figures>
+        <Figure label="Issued" value={fmtNum(issue.fabricQtyIssued)} unit={issue.uom ?? issue.roll?.uom} />
+        {batch.length > 1 && (
+          <Figure
+            label={`Batch, ${batch.length} rolls`}
+            value={fmtNum(batchTotal)}
+            unit={issue.uom ?? issue.roll?.uom}
+          />
+        )}
+        <Figure
+          label="Roll balance"
+          value={issue.roll ? fmtNum(issue.roll.balanceQty) : null}
+          unit={issue.roll?.uom}
+        />
+        <Figure label="Date" value={fmtDate(issue.issueDate)} />
+      </Figures>
+
+      <DetailSections>
+        <DetailSection title="Issue">
+          {issue.batchNo && <Detail label="Batch No" value={issue.batchNo} mono />}
+          {issue.deliveryDate && <Detail label="Delivery date" value={fmtDate(issue.deliveryDate)} />}
+          <Detail label="Order No" value={issue.order?.orderNo} mono />
+          <Detail label="Style No" value={issue.style?.styleNo} mono />
+          <Detail label="Issued by" value={issue.issuedByName} sub={issue.issuedByEmployee?.designation} />
+          {issue.issuedToName && <Detail label="Issued to" value={issue.issuedToName} />}
+          <Detail label="Job worker" value={issue.vendor?.vendorName} />
+          <Detail label="From location" value={issue.location} />
+          {issue.remarks && <Detail label="Remarks" value={issue.remarks} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Fabric">
+          <Detail label="Roll No" value={issue.roll?.rollNo} mono />
+          <Detail label="Fabric name" value={issue.fabricName} />
+          <Detail label="Color" value={issue.colorCode} />
+          <Detail
+            label="Stock item"
+            value={issue.inventoryItem?.itemCode}
+            sub={issue.inventoryItem?.description}
+            mono
+            className="span-2"
+          />
+        </DetailSection>
+      </DetailSections>
+
+      {/* The rolls posted with this one. Each is its own issue with its own
+          ledger entry; the batch is what they left the store as. */}
+      {batch.length > 1 && (
+        <div className="card" style={{ marginBottom: 16 }}>
+          <div className="card-header">
+            <span>Issued together - batch {issue.batchNo}</span>
+            <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
+              {batch.length} rolls
+            </span>
+          </div>
+          <TableWrap>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>Issue No</th>
+                  <th>Roll</th>
+                  <th className="num">Qty</th>
+                </tr>
+              </thead>
+              <tbody>
+                {batch.map((b) => (
+                  <tr
+                    key={b.id}
+                    className={b.id === issue.id ? '' : 'clickable'}
+                    onClick={() => b.id !== issue.id && navigate(`/fabric-issues/${b.id}`)}
+                  >
+                    <td className="code">
+                      {b.issueNo}
+                      {b.id === issue.id && <span className="faint"> (this one)</span>}
+                    </td>
+                    <td className="code">{b.roll?.rollNo}</td>
+                    <td className="num">
+                      {fmtNum(b.fabricQtyIssued)} <span className="faint">{b.uom}</span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+              <tfoot>
+                <tr>
+                  <td colSpan={2} className="faint">
+                    Batch total
+                  </td>
+                  <td className="num">
+                    <strong>{fmtNum(batchTotal)}</strong>
+                  </td>
+                </tr>
+              </tfoot>
+            </table>
+          </TableWrap>
         </div>
-      </div>
+      )}
 
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <span>Stock movement</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            written in the same transaction as the issue
-          </span>
         </div>
         {movements.length === 0 ? (
           <div className="card-body muted">

@@ -25,8 +25,6 @@ const requiredDropdown = (max, label) => requiredText(max, label);
 
 // --- List Master -----------------------------------------------------------
 
-export const masterListQuery = listQuery;
-
 export const createMasterListSchema = z.object({
   code: z
     .string()
@@ -73,6 +71,14 @@ const buyerAddressSchema = z.object({
   address: requiredText(1000, 'Address'),
   country: optionalText(80),
 });
+
+/** A whole count from 1 to 1000; blank or null leaves it as it is. */
+function packCount(label) {
+  return z
+    .union([z.literal(''), z.null(), z.coerce.number().int(`${label} must be a whole number`).min(1, `${label} must be at least 1`).max(1000)])
+    .optional()
+    .transform((v) => (v === '' || v === null ? undefined : v));
+}
 
 export const createBuyerSchema = z.object({
   /*
@@ -193,8 +199,6 @@ const bomLineSchema = z
     itemCategory: requiredDropdown(60, 'Item category'),
     subCategory: dropdown(60),
     accessoriesItem: dropdown(80),
-    /** L_AccessoryVariety - which button, which zipper. */
-    accessoryType: dropdown(120),
     description: optionalText(200),
     colorCode: dropdown(60),
     content: dropdown(80),
@@ -393,6 +397,21 @@ export const createStyleSchema = z.object({
       }
       return n;
     }),
+  /**
+   * Phase 2 - pieces one tailor should stitch in an hour on this style.
+   * Blank clears it (same reason as qtyPerCarton above: an empty imported
+   * cell means "clear", not zero). Above zero when given.
+   */
+  hourlyTarget: z
+    .union([z.literal(''), z.null(), decimal('Hourly target', { allowZero: false, max: 100000 })])
+    .optional()
+    .transform((v) => (v === '' ? null : v)),
+  /**
+   * Phase 6 - bags (one piece each) to a packet, and packets to a carton.
+   * Blank keeps what the style has; a new style starts at 10 and 10.
+   */
+  bagsPerPacket: packCount('Bags per packet'),
+  packetsPerCarton: packCount('Packets per carton'),
   imageRef: optionalText(200),
   status: statusActive.default('ACTIVE'),
   remarks: optionalText(2000),

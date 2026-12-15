@@ -29,7 +29,6 @@ import {
   ColumnMenu,
   Alert,
   EmptyState,
-  EnumSelect,
   Field,
   Modal,
   PageHeader,
@@ -39,12 +38,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
-import { fmtDate, fmtEnum, fmtMoney, fmtNum } from '../../utils/format.js';
+import { fmtDate, fmtEnum, fmtMoney, fmtNum, fmtVendor } from '../../utils/format.js';
 import JobWorkForm from './JobWorkForm.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 /**
  * What this register can show, and what it shows unasked.
@@ -60,7 +61,7 @@ const COLUMNS = [
   { key: 'date', label: 'Date' },
   { key: 'process', label: 'Process' },
   { key: 'roll', label: 'Roll', optional: true },
-  { key: 'colour', label: 'Colour', optional: true },
+  { key: 'colour', label: 'Color', optional: true },
   { key: 'vendor', label: 'Vendor' },
   { key: 'sent', label: 'Sent' },
   { key: 'returned', label: 'Returned' },
@@ -89,7 +90,8 @@ export default function JobWorkList() {
       process: urlProcess,
       status: '',
       vendorId: '',
-      pendingReturn: '',
+      dateFrom: '',
+      dateTo: '',
     },
     // This screen owns `?process=` - the tabs below write it, and the effect
     // further down turns it back into a filter. The list hook reads it on the
@@ -173,7 +175,7 @@ export default function JobWorkList() {
             type="button"
             className={`btn ${active === p.process ? 'btn-primary' : ''}`}
             onClick={() => selectProcess(p.process)}
-            title={`${p.documentName} · ${p.vendorLabel} · ${p.lossLabel}`}
+            title={`${p.documentName}, ${p.vendorLabel}, ${p.lossLabel}`}
           >
             {p.label}
           </button>
@@ -187,7 +189,7 @@ export default function JobWorkList() {
               <TextInput
                 id="jw-search"
                 type="search"
-                placeholder="Search job no, colour, content, construction..."
+                placeholder="Search job no, color, content, construction…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -198,23 +200,15 @@ export default function JobWorkList() {
             <RecordSelect
               id="jw-f-vendor"
               options={vendorOptions}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All vendors"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
             />
           </Field>
 
-          <div className="field">
-            <label htmlFor="jw-f-pending">Show</label>
-            <EnumSelect
-              id="jw-f-pending"
-              options={[{ value: 'true', label: 'Still at the vendor' }]}
-              placeholder="All jobs"
-              value={list.filters.pendingReturn ?? ''}
-              onChange={(e) => list.setFilter('pendingReturn', e.target.value)}
-            />
-          </div>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -225,7 +219,7 @@ export default function JobWorkList() {
                 <SortableTh field="issueDate" label="Date" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
                 <SortableTh field="process" label="Process" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} />
                 {cols.show('roll') && <th>Roll</th>}
-                {cols.show('colour') && <th>Colour</th>}
+                {cols.show('colour') && <th>Color</th>}
                 <th>Vendor</th>
                 <SortableTh field="qty" label="Sent" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />
                 <SortableTh field="receivedQty" label="Returned" sortBy={list.sortBy} sortDir={list.sortDir} onSort={list.toggleSort} className="num" />
@@ -241,7 +235,7 @@ export default function JobWorkList() {
               {list.loading && (
                 <tr>
                   <td colSpan={cols.colSpan} className="loading-row">
-                    <Spinner label="Loading job work..." />
+                    <Spinner label="Loading job work…" />
                   </td>
                 </tr>
               )}
@@ -281,7 +275,7 @@ export default function JobWorkList() {
                       <td className="num">
                         {j.shrinkagePctDisplay}%
                         <div className="faint">
-                          {j.meta.lossLabel.toLowerCase()} · {j.standardShrinkagePctDisplay}% allowed
+                          {j.meta.lossLabel.toLowerCase()}, {j.standardShrinkagePctDisplay}% allowed
                         </div>
                       </td>
                     )}
@@ -316,7 +310,7 @@ export default function JobWorkList() {
               setCreating(false);
               setBanner({
                 kind: 'success',
-                text: `${saved.dyeIssueNo} raised — ${saved.meta.label.toLowerCase()} at ${saved.vendor?.vendorName}.`,
+                text: `${saved.dyeIssueNo} raised: ${saved.meta.label.toLowerCase()} at ${saved.vendor?.vendorName}.`,
               });
               navigate(`/job-works/${saved.id}`);
             }}

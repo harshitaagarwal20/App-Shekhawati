@@ -77,14 +77,16 @@ first request rather than silently allowing everyone.
 
 Also implemented:
 
-- **Forced first password change.** Every seeded and admin-created account is
-  flagged `mustChangePassword`. `requirePasswordChanged` blocks the whole API
-  except `/auth/me`, `/auth/change-password` and the logout routes, so the user
-  can complete exactly the one action that is open to them.
-- **Login rate limiting** — 10 attempts per 15 minutes, keyed on username.
-  In-process and dependency-free, because the fixed stack has no rate-limit
-  package or Redis. Adequate for one on-premise API process; move it to a shared
-  store if the API is ever run multi-process.
+- **Forced first password change - RETIRED.** Phase 1 flagged every seeded
+  and admin-created account `mustChangePassword`, and `requirePasswordChanged`
+  blocked the API until the password was changed. Both are gone: accounts are
+  created with the flag off and nothing blocks on it. The column and the
+  client's Change Password screen remain; a person changes their password
+  there when they choose to.
+- **No login rate limiting.** There used to be a lockout after 10 failed
+  attempts in 15 minutes; it was removed at the office's request, so failed
+  logins never lock an account. Token refresh and the assistant are still
+  rate limited (in-process, see `server/src/middleware/rateLimit.js`).
 - **Uniform failure message** for an unknown username and a wrong password, with
   a bcrypt comparison run either way so the two take comparable time.
 - **Last-admin guard** — the final active `ADMIN` cannot be deactivated or

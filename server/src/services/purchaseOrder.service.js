@@ -64,7 +64,7 @@ import prisma from '../config/prisma.js';
 import { ApiError } from '../utils/ApiError.js';
 import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
 import * as masterLists from './masterList.service.js';
-import { assertAccessoryVariety, assertValueInList } from './masterList.service.js';
+import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
 import * as engine from './approvalEngine.js';
 import { env } from '../config/env.js';
@@ -76,6 +76,10 @@ import { assertRequirement, requirementFor } from '../domain/requirement.js';
 // local `tolerance` holding the resolved fraction, and a module alias that
 // shadowed it would be a trap for the next reader.
 import * as toleranceMaster from './tolerance.service.js';
+import { masterItemFor } from './inventory.service.js';
+
+/** The columns that say WHAT a purchase order line buys - its Item Master item. */
+const PO_ITEM_IDENTITY = ['item', 'subCategory', 'accessoriesItem', 'colorCode', 'gsm', 'count', 'uom'];
 
 export const SORTABLE = [
   'poId',
@@ -95,10 +99,22 @@ export const SORTABLE = [
   'createdAt',
 ];
 
-const SEARCH = ['poId', 'item', 'subCategory', 'accessoriesItem', 'accessoryType', 'size', 'hsnCode', 'containerNo', 'remarks', 'address'];
+const SEARCH = ['poId', 'item', 'subCategory', 'accessoriesItem', 'size', 'hsnCode', 'containerNo', 'remarks', 'address'];
 
 const D = (v) => new Prisma.Decimal(v ?? 0);
 const ZERO = D(0);
+
+/**
+ * The GSM as the purchase order prints it: "510 gram", not "510 GSM". The
+ * master list stores "510 GSM" (a few rows hold "510" alone); the sheet the
+ * vendor reads states the fabric's weight in grams.
+ */
+function gsmInGrams(gsm) {
+  if (!gsm) return null;
+  const text = String(gsm).trim();
+  const bare = text.replace(/\s*gsm\s*$/i, '');
+  return /^\d+(\.\d+)?$/.test(bare) ? `${bare} gram` : text;
+}
 
 /**
  * Excess ceilings, as fractions.
@@ -185,7 +201,6 @@ const INCLUDE = {
       item: true,
       subCategory: true,
       accessoriesItem: true,
-      accessoryType: true,
       uom: true,
       qty: true,
       rateQuoted: true,
@@ -443,19 +458,6 @@ async function validateDropdowns(data, existing = null) {
       allow: existing?.subCategory && existing.item === item ? [existing.subCategory] : null,
     });
   }
-
-  /*
-   * The variety must be a listed one that belongs to the item. On an edit the
-   * value the row already holds is kept even if it is not in the list - the
-   * free text typed before varieties were a dropdown.
-   */
-  if (data.accessoryType !== undefined) {
-    await assertAccessoryVariety(
-      data.accessoriesItem !== undefined ? data.accessoriesItem : existing?.accessoriesItem,
-      data.accessoryType,
-      { allow: existing?.accessoryType ? [existing.accessoryType] : null },
-    );
-  }
 }
 
 /** Loads the vendor a PO is placed on, and refuses one who cannot be bought from. */
@@ -642,9 +644,11 @@ async function alreadyOrderedQty_({ orderId, item, subCategory, accessoriesItem,
       ...LIVE_AGAINST_REQUIREMENT,
       ...(excludeId ? { id: { not: excludeId } } : {}),
     },
-    select: { orderQty: true },
+    select: { orderQty: true, receivedQty: true, status: true },
   });
-  return rows.reduce((a, r) => a.plus(D(r.orderQty)), ZERO);
+  // A COMPLETED PO is finished: it consumed what arrived, not what it asked
+  // for. A PO closed short therefore frees its shortfall for a re-order.
+  return rows.reduce((a, r) => a.plus(D(r.status === 'COMPLETED' ? r.receivedQty : r.orderQty)), ZERO);
 }
 
 /**
@@ -781,23 +785,30 @@ export async function quantityCeiling({
  * turn up wrong - is a large part of what the approval step is FOR.
  *
  * Each entry is [field, label, appliesTo]. `appliesTo` decides whether the
- * field is required for THIS line: an HSN code is needed on everything, but a
- * GSM and a content only mean anything on fabric.
+ * field is required for THIS line: an address is needed on everything, but a
+ * GSM and a content only mean anything on fabric. The HSN code is optional -
+ * the PO screens no longer ask for it.
  */
 const APPROVAL_REQUIREMENTS = [
   ['address', 'a delivery address', () => true],
-  ['hsnCode', 'an HSN code', () => true],
   ['gsm', 'a GSM', (po) => po.item === 'Fabric'],
   ['content', 'a fabric content', (po) => po.item === 'Fabric'],
-  ['colorCode', 'a colour', (po) => po.item === 'Fabric'],
+  ['colorCode', 'a color', (po) => po.item === 'Fabric'],
   ['subCategory', 'a sub-category', (po) => po.item === 'Fabric'],
   ['accessoriesItem', 'an accessory item', (po) => po.item === 'Accessories'],
   ['subCategory', 'a stationery item', (po) => isStationery(po.item)],
 ];
 
-/** Everything this PO still has to say before a vendor could act on it. */
+/**
+ * Everything this PO still has to say before a vendor could act on it.
+ *
+ * A PO raised before its vendor had an address carries none, and no screen
+ * edits it - so the vendor's address as it stands now counts, and approval
+ * snapshots it onto the PO. Filling it in the Vendor Master is the fix.
+ */
 function missingForApproval(po) {
-  return APPROVAL_REQUIREMENTS.filter(([field, , appliesTo]) => appliesTo(po) && !po[field]).map(
+  const subject = { ...po, address: po.address || po.vendor?.address || null };
+  return APPROVAL_REQUIREMENTS.filter(([field, , appliesTo]) => appliesTo(subject) && !subject[field]).map(
     ([field, label]) => ({ field, label }),
   );
 }
@@ -1008,7 +1019,7 @@ export async function listDocuments(query) {
           orderBy: { lineNo: 'asc' },
           select: {
             id: true, poId: true, lineNo: true, item: true, subCategory: true,
-            accessoriesItem: true, accessoryType: true, uom: true, orderQty: true,
+            accessoriesItem: true, uom: true, orderQty: true,
             receivedQty: true, rate: true, amount: true, status: true, approvalStatus: true,
             workflowState: true, orderId: true, styleId: true, containerNo: true,
           },
@@ -1098,22 +1109,33 @@ export async function getById(id) {
       orderBy: { actedAt: 'asc' },
     }),
     receiptSummary(id),
-    prisma.gatePass.findMany({
-      where: { purchaseOrderId: id, deletedAt: null },
-      orderBy: { gatePassDate: 'asc' },
-      select: {
-        id: true,
-        gatePassNo: true,
-        gatePassDate: true,
-        type: true,
-        qty: true,
-        receivedQty: true,
-        variationPct: true,
-        uom: true,
-        status: true,
-        purpose: true,
-      },
-    }),
+    prisma.gatePass
+      .findMany({
+        // This PO may be line 1 of a pass or a further line of the same lorry.
+        where: { OR: [{ purchaseOrderId: id }, { extraLines: { some: { purchaseOrderId: id } } }], deletedAt: null },
+        orderBy: { gatePassDate: 'asc' },
+        select: {
+          id: true,
+          gatePassNo: true,
+          gatePassDate: true,
+          type: true,
+          purchaseOrderId: true,
+          qty: true,
+          receivedQty: true,
+          variationPct: true,
+          uom: true,
+          status: true,
+          purpose: true,
+          extraLines: {
+            where: { purchaseOrderId: id },
+            select: { qty: true, receivedQty: true, variationPct: true, uom: true },
+          },
+        },
+      })
+      // The quantities shown are this PO's line, wherever it sits on the pass.
+      .then((rows) => rows.map(({ extraLines, purchaseOrderId, ...gp }) => (
+        purchaseOrderId === id || !extraLines[0] ? gp : { ...gp, ...extraLines[0] }
+      ))),
     // The shared workflow position, so this screen draws the same progress
     // trail as every other approvable document in the system.
     engine.statusOf('PURCHASE_ORDER', id),
@@ -1196,6 +1218,7 @@ async function receiptSummary(purchaseOrderId) {
       grnNo: true,
       grnDate: true,
       billNo: true,
+      invoiceNo: true,
       rollNo: true,
       receivingQty: true,
       inventoryRate: true,
@@ -1224,7 +1247,9 @@ async function receiptSummary(purchaseOrderId) {
 /** Counts what has been raised against a PO. */
 async function downstreamUsage(purchaseOrderId) {
   const [gatePasses, grns] = await Promise.all([
-    prisma.gatePass.count({ where: { purchaseOrderId, deletedAt: null } }),
+    prisma.gatePass.count({
+      where: { OR: [{ purchaseOrderId }, { extraLines: { some: { purchaseOrderId } } }], deletedAt: null },
+    }),
     prisma.grn.count({ where: { purchaseOrderId, deletedAt: null } }),
   ]);
   return { gatePasses, grns, total: gatePasses + grns };
@@ -1308,7 +1333,7 @@ async function createDocumentInternal(input, actorId) {
     // Two sizes of one material are two lines, not a duplicate - and nor are
     // the same material for two different containers, which is two separate
     // deliveries the vendor has to make.
-    [l.item, l.subCategory ?? '', l.accessoriesItem ?? '', l.accessoryType ?? '', l.size ?? '', l.colorCode ?? '',
+    [l.item, l.subCategory ?? '', l.accessoriesItem ?? '', l.size ?? '', l.colorCode ?? '',
       l.uom, l.orderId ?? input.orderId ?? '', l.styleId ?? '',
       l.containerNo ?? input.containerNo ?? ''].join('|'),
   );
@@ -1403,6 +1428,9 @@ async function createDocumentInternal(input, actorId) {
  */
 async function prepareLine(input, { vendor, poDate }) {
   await validateDropdowns(input);
+  // The item has to be one the Item Master holds - the PO screen picks it
+  // from there, and the GRN against this line will receive into it.
+  await masterItemFor(input);
 
   const order = await resolveOrder(input.orderId);
   const quotation = await resolveQuotation(input.quotationId, vendor.id);
@@ -1502,7 +1530,6 @@ async function writeLine(tx, ctx, { header, lineNo, actorId }) {
       item: input.item,
       subCategory: input.subCategory ?? null,
       accessoriesItem: input.accessoriesItem ?? null,
-      accessoryType: input.accessoryType ?? null,
       size: input.size ?? null,
       excessAllowed: D(input.excessAllowed ?? 0),
       vendorId: vendor.id,
@@ -1566,11 +1593,49 @@ export async function getDocument(headerId) {
   const order = header.orderId
     ? await prisma.buyerOrder.findUnique({ where: { id: header.orderId }, select: { id: true, orderNo: true } })
     : null;
-  const lines = header.lines.map(project);
-  const history = await prisma.approvalHistory.findMany({
-    where: { documentType: 'PURCHASE_ORDER', documentId: { in: header.lines.map((l) => l.id) } },
-    orderBy: { actedAt: 'asc' },
-  });
+  const lineIds = header.lines.map((l) => l.id);
+  const [history, grns] = await Promise.all([
+    prisma.approvalHistory.findMany({
+      where: { documentType: 'PURCHASE_ORDER', documentId: { in: lineIds } },
+      orderBy: { actedAt: 'asc' },
+    }),
+    /*
+     * What came in against each line - so the PO says not only how much has
+     * arrived but on which receipts. A reversed receipt is listed and marked:
+     * it no longer counts towards `receivedQty`, but it happened.
+     */
+    prisma.grn.findMany({
+      where: { purchaseOrderId: { in: lineIds }, deletedAt: null },
+      orderBy: [{ grnDate: 'asc' }, { grnNo: 'asc' }],
+      select: {
+        id: true,
+        headerId: true,
+        grnNo: true,
+        grnDate: true,
+        billNo: true,
+        invoiceNo: true,
+        purchaseOrderId: true,
+        receivingQty: true,
+        uom: true,
+        reversedAt: true,
+      },
+    }),
+  ]);
+  const receiptsByLine = new Map(lineIds.map((id) => [id, []]));
+  for (const g of grns) {
+    receiptsByLine.get(g.purchaseOrderId)?.push({ ...g, reversed: Boolean(g.reversedAt) });
+  }
+  const lines = header.lines.map((l) => ({
+    ...project(l),
+    receipts: receiptsByLine.get(l.id) ?? [],
+    // What approval would still refuse this line for, so the document can say
+    // so before anybody presses Approve. The header's vendor carries the
+    // address the check falls back to.
+    missingForApproval:
+      l.approvalStatus === 'PENDING' && l.status !== 'CANCELLED'
+        ? missingForApproval({ ...l, vendor: header.vendor })
+        : [],
+  }));
   const live = lines.filter((l) => l.approvalStatus !== 'REJECTED' && l.status !== 'CANCELLED');
   return {
     ...header,
@@ -1605,6 +1670,23 @@ export async function approveDocument(headerId, { remarks } = {}, actor) {
     }
   }
   for (const line of pending) await approve(line.id, { remarks }, actor);
+  return getDocument(headerId);
+}
+
+/**
+ * One delivery address for the whole document: the header and every line not
+ * yet decided. A decided line was sent with the address it had, and keeps it.
+ */
+export async function setDocumentAddress(headerId, { address }, actorId) {
+  const header = await prisma.purchaseOrderHeader.findFirst({ where: { id: headerId, deletedAt: null } });
+  if (!header) throw ApiError.notFound('Purchase order');
+  await prisma.$transaction([
+    prisma.purchaseOrderHeader.update({ where: { id: headerId }, data: { address, updatedById: actorId } }),
+    prisma.purchaseOrder.updateMany({
+      where: { headerId, deletedAt: null, approvalStatus: 'PENDING', status: { not: 'CANCELLED' } },
+      data: { address, updatedById: actorId },
+    }),
+  ]);
   return getDocument(headerId);
 }
 
@@ -1677,7 +1759,6 @@ export async function printDocument(headerId) {
       item: l.item,
       subCategory: l.subCategory,
       accessoriesItem: l.accessoriesItem,
-      accessoryType: l.accessoryType,
       size: l.size,
       colorCode: l.colorCode,
       gsm: l.gsm,
@@ -1693,8 +1774,8 @@ export async function printDocument(headerId) {
        * accessories on this form and fabric on the other; a description that
        * differed between them would read as a difference in the goods.
        */
-      description: [l.item, l.subCategory, l.accessoriesItem, l.accessoryType,
-        l.size ? `Size ${l.size}` : null, l.content, l.gsm, l.count, l.colorCode]
+      description: [l.item, l.subCategory, l.accessoriesItem,
+        l.size ? `Size ${l.size}` : null, l.content, gsmInGrams(l.gsm), l.count, l.colorCode]
         .filter(Boolean)
         .join(' / '),
       excessAllowedPct: D(l.excessAllowed).mul(100).toFixed(2),
@@ -1789,6 +1870,13 @@ export async function update(id, input, actorId) {
   }
 
   await validateDropdowns(input, existing);
+
+  // An edit that changes what is being bought must still name a master item.
+  if (PO_ITEM_IDENTITY.some((k) => input[k] !== undefined)) {
+    await masterItemFor(
+      Object.fromEntries(PO_ITEM_IDENTITY.map((k) => [k, input[k] !== undefined ? input[k] : existing[k]])),
+    );
+  }
 
   const vendorId = input.vendorId ?? existing.vendorId;
   const vendor = await resolveVendor(vendorId);
@@ -1893,7 +1981,6 @@ export async function update(id, input, actorId) {
       ...(input.item !== undefined ? { item: input.item } : {}),
       ...(input.subCategory !== undefined ? { subCategory: input.subCategory } : {}),
       ...(input.accessoriesItem !== undefined ? { accessoriesItem: input.accessoriesItem } : {}),
-      ...(input.accessoryType !== undefined ? { accessoryType: input.accessoryType } : {}),
       ...(input.size !== undefined ? { size: input.size } : {}),
       ...(input.excessAllowed !== undefined ? { excessAllowed: D(input.excessAllowed) } : {}),
       ...(input.vendorId !== undefined ? { vendorId: input.vendorId } : {}),
@@ -1947,7 +2034,10 @@ export async function update(id, input, actorId) {
  * is approved is provably qty x rate and not whatever a stale row held.
  */
 export async function approve(id, { remarks }, actor) {
-  const po = await prisma.purchaseOrder.findFirst({ where: { id, deletedAt: null } });
+  const po = await prisma.purchaseOrder.findFirst({
+    where: { id, deletedAt: null },
+    include: { vendor: { select: { address: true } } },
+  });
   if (!po) throw ApiError.notFound('Purchase order');
 
   if (po.approvalStatus !== 'PENDING') {
@@ -2002,6 +2092,9 @@ export async function approve(id, { remarks }, actor) {
         // Recomputed and stamped one last time, so what is approved is
         // provably qty x rate and not whatever a stale row held.
         amount,
+        // The address the vendor is sent, snapshotted now if the PO was
+        // raised before the vendor had one.
+        ...(po.address ? {} : { address: po.vendor.address }),
         // An approved PO is live procurement, not a pending draft.
         status: po.status === 'PENDING' ? 'IN_PROGRESS' : po.status,
       },
@@ -2178,6 +2271,71 @@ export async function setStatus(id, status, actorId) {
     return row;
   });
 
+  return project(updated);
+}
+
+/**
+ * CLOSES A PO LINE WHOSE REMAINDER IS NOT COMING.
+ *
+ * The vendor has said the rest will not be supplied, so the line stops
+ * expecting it. Nothing received is cancelled; part received is COMPLETED at
+ * what arrived - which is what the requirement ceiling then counts, so the
+ * shortfall can be bought elsewhere. The reason goes on the trail.
+ *
+ * Refused while goods are at the gate against it with no GRN yet: those are
+ * coming, and closing the line under them would leave a pass with nothing to
+ * receive into.
+ */
+export async function closeShort(id, { reason }, actorId) {
+  const po = await prisma.purchaseOrder.findFirst({ where: { id, deletedAt: null } });
+  if (!po) throw ApiError.notFound('Purchase order');
+  if (po.approvalStatus !== 'APPROVED') {
+    throw ApiError.badRequest(`${po.poId} is ${po.approvalStatus.toLowerCase()}. Only an approved PO is closed; a pending one is rejected or edited.`);
+  }
+  if (['COMPLETED', 'CANCELLED'].includes(po.status)) {
+    throw ApiError.badRequest(`${po.poId} is already ${po.status.toLowerCase()}.`);
+  }
+  const pending = D(po.orderQty).minus(D(po.receivedQty));
+  if (!pending.greaterThan(0)) {
+    throw ApiError.badRequest(`${po.poId} has nothing left to arrive.`);
+  }
+  const atGate = await prisma.gatePass.count({
+    where: {
+      OR: [{ purchaseOrderId: id }, { extraLines: { some: { purchaseOrderId: id } } }],
+      deletedAt: null,
+      grns: { none: { deletedAt: null, purchaseOrderId: id } },
+    },
+  });
+  if (atGate > 0) {
+    throw ApiError.conflict(
+      `${atGate} gate pass(es) are allocated to ${po.poId} with no GRN yet. Receive or cancel them before closing it.`,
+    );
+  }
+
+  const status = D(po.receivedQty).greaterThan(0) ? 'COMPLETED' : 'CANCELLED';
+  const remarks = `Closed with ${pending.toFixed(4)} ${po.uom} not coming: ${reason}`;
+  const updated = await prisma.$transaction(async (tx) => {
+    const row = await tx.purchaseOrder.update({
+      where: { id },
+      data: {
+        status,
+        ...(status === 'CANCELLED' ? { workflowState: 'CANCELLED' } : {}),
+        updatedById: actorId,
+      },
+      include: LIST_INCLUDE,
+    });
+    await engine.record(tx, {
+      documentType: 'PURCHASE_ORDER',
+      documentId: id,
+      documentNo: row.poId,
+      action: status === 'CANCELLED' ? 'CANCELLED' : 'SUBMITTED',
+      fromStatus: po.status,
+      toStatus: status,
+      actor: { userId: actorId },
+      remarks,
+    });
+    return row;
+  });
   return project(updated);
 }
 
@@ -2394,6 +2552,9 @@ export async function printView(id) {
     documentTitle: 'PURCHASE ORDER',
     poId: po.poId,
     poDate: po.poDate,
+    // Kept on the header; a single-line PO printed on its own still states them.
+    deliveryDate: po.header?.deliveryDate ?? null,
+    paymentTerms: po.header?.paymentTerms ?? null,
     orderMode: po.orderMode,
     status: po.status,
     approvalStatus: po.approvalStatus,
@@ -2419,10 +2580,9 @@ export async function printView(id) {
       item: po.item,
       subCategory: po.subCategory,
       accessoriesItem: po.accessoriesItem,
-      accessoryType: po.accessoryType,
       size: po.size,
-      description: [po.item, po.subCategory, po.accessoriesItem, po.accessoryType,
-        po.size ? `Size ${po.size}` : null, po.content, po.gsm, po.count, po.colorCode]
+      description: [po.item, po.subCategory, po.accessoriesItem,
+        po.size ? `Size ${po.size}` : null, po.content, gsmInGrams(po.gsm), po.count, po.colorCode]
         .filter(Boolean)
         .join(' / '),
       hsnCode: po.hsnCode,
@@ -2568,7 +2728,6 @@ export async function options({ vendorId, orderId, approvedOnly, openOnly } = {}
       item: true,
       subCategory: true,
       accessoriesItem: true,
-      accessoryType: true,
       size: true,
       uom: true,
       orderQty: true,
@@ -2585,7 +2744,8 @@ export async function options({ vendorId, orderId, approvedOnly, openOnly } = {}
       approvalStatus: true,
       address: true,
       vendor: { select: { id: true, vendorName: true, vendorCode: true, address: true } },
-      order: { select: { id: true, orderNo: true } },
+      // The buyer too, so a dropdown can say who the goods are for.
+      order: { select: { id: true, orderNo: true, buyer: { select: { buyerName: true, buyerCode: true } } } },
       // The multi-line PO the line belongs to, so a dropdown can say "PO-003".
       header: { select: { poNo: true } },
     },

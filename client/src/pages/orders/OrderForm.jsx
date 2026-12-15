@@ -22,6 +22,8 @@ import { z } from 'zod';
 import { buyers as buyersApi, orders as ordersApi, styles as stylesApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
+  CollapsibleSection,
   EnumSelect,
   Field,
   MasterSelect,
@@ -39,20 +41,24 @@ import ColourwayGrid, {
   gridTotal,
   linesFromGrid,
 } from './ColourwayGrid.jsx';
+import { fmtBuyer, todayInput } from '../../utils/format.js';
+import { useDraft, useKeepDraft, useRemountKey } from '../../hooks/useDraft.js';
 
 const optional = (max) =>
   z.string().trim().max(max).optional().transform((v) => (v ? v : undefined));
 
-/**
- * The excess the office grants without asking, as a PERCENTAGE (the server
- * holds the same number as the fraction 0.02). Above this the excess goes to
- * the Director and the ceiling does not move until they sign.
- */
-const AUTO_APPROVED_PCT = 2;
+/** A fraction from the server (0.02) as the percentage this form shows (2). */
+const fractionToPct = (f) => Math.round(Number(f) * 1e6) / 1e4;
+
+// The server's rule for a typed document number, so it is caught before saving.
+const DOC_NO = /^[A-Za-z0-9](?:[A-Za-z0-9 _./-]*[A-Za-z0-9])?$/;
 
 const schema = z
   .object({
-    orderNo: optional(40),
+    orderNo: optional(40).refine(
+      (v) => !v || (DOC_NO.test(v) && !v.includes('..')),
+      'Use letters and digits, with - / . _ or spaces between them',
+    ),
     orderDate: z.string().trim().min(1, 'Order date is required'),
     buyerId: z.string().uuid('Select a buyer'),
     styleId: z.string().uuid('Select a style'),
@@ -80,11 +86,6 @@ const schema = z
       .trim()
       .optional()
       .refine((v) => !v || (Number.isFinite(Number(v)) && Number(v) >= 0), 'Price must be zero or more'),
-    exchangeRate: z
-      .string()
-      .trim()
-      .optional()
-      .refine((v) => !v || (Number.isFinite(Number(v)) && Number(v) > 0), 'Rate must be greater than zero'),
     excessPctInput: z
       .string()
       .trim()
@@ -96,25 +97,14 @@ const schema = z
     excessJustification: optional(2000),
     remarks: optional(2000),
   })
-  /*
-   * Only an excess that needs a DECISION needs a case made for it. Up to and
-   * including AUTO_APPROVED_PCT the excess is granted on entry - see
-   * excessOnEntry() in buyerOrder.service.js, which is the authority - so
-   * demanding a justification here would be asking the merchandiser to argue
-   * a point nobody is going to read. Kept in step with the server by hand:
-   * the server refuses either way, this only decides when to ask.
-   */
-  .refine((d) => Number(d.excessPctInput || 0) <= AUTO_APPROVED_PCT || Boolean(d.excessJustification), {
-    message: `A justification is required for an excess above ${AUTO_APPROVED_PCT}%`,
-    path: ['excessJustification'],
-  })
   // The same rule the server holds: goods leave the factory before they are due.
   .refine((d) => !d.exFactoryDate || !d.buyerDeliveryDate || d.exFactoryDate <= d.buyerDeliveryDate, {
     message: 'Ex-factory must be on or before the buyer delivery date',
     path: ['exFactoryDate'],
   });
 
-const today = () => new Date().toISOString().slice(0, 10);
+// Kolkata's calendar date, not UTC's - before 05:30 IST those differ by a day.
+const today = todayInput;
 const asDateInput = (v) => (v ? String(v).slice(0, 10) : '');
 
 /** The form takes a human percentage (2); the API takes a fraction (0.02). */
@@ -122,8 +112,16 @@ const toFraction = (pct) => (pct ? String(Number(pct) / 100) : '0');
 const toPercent = (fraction) =>
   fraction === undefined || fraction === null ? '' : String(Number(fraction) * 100);
 
-export default function OrderForm({ order, onSaved, onCancel }) {
+/** Remounted blank when its draft is discarded - see useDraft. */
+export default function OrderForm(props) {
+  const [round, remount] = useRemountKey();
+  return <OrderFormFields key={round} {...props} onDiscardDraft={remount} />;
+}
+
+function OrderFormFields({ order, onSaved, onCancel, onDiscardDraft }) {
   const isNew = !order;
+  const draft = useDraft('buyer-order', { enabled: isNew, onDiscard: onDiscardDraft });
+  const saved0 = draft.initial;
   // A price on this form means ONE line. An order holding several styles is
   // priced line by line from its detail screen.
   const multiLine = !isNew && (order.lines?.length ?? 0) > 1;
@@ -134,8 +132,8 @@ export default function OrderForm({ order, onSaved, onCancel }) {
    */
   const existingGrid = isNew ? null : gridFromLines(order.lines);
   const gridEligible = isNew || existingGrid !== null;
-  const [gridMode, setGridMode] = useState(!isNew && multiLine && existingGrid !== null);
-  const [grid, setGrid] = useState(existingGrid);
+  const [gridMode, setGridMode] = useState(saved0?.gridMode ?? (!isNew && multiLine && existingGrid !== null));
+  const [grid, setGrid] = useState(saved0?.grid ?? existingGrid);
   const [serverError, setServerError] = useState('');
   const [buyerOptions, setBuyerOptions] = useState(null);
   const [styleOptions, setStyleOptions] = useState(null);
@@ -152,7 +150,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
   } = useForm({
     resolver: zodResolver(schema),
     defaultValues: isNew
-      ? { orderDate: today(), orderQty: '', excessPctInput: '' }
+      ? { orderDate: today(), orderQty: '', excessPctInput: '', currency: 'INR', ...saved0?.values }
       : {
           orderNo: order.orderNo,
           orderDate: asDateInput(order.orderDate),
@@ -174,7 +172,6 @@ export default function OrderForm({ order, onSaved, onCancel }) {
           priceTerms: order.priceTerms ?? '',
           paymentTerms: order.paymentTerms ?? '',
           unitPrice: order.lines?.length === 1 && order.lines[0].unitPrice != null ? String(Number(order.lines[0].unitPrice)) : '',
-          exchangeRate: order.exchangeRate != null ? String(Number(order.exchangeRate)) : '',
           excessPctInput: toPercent(order.excessPct),
           excessJustification: order.excessJustification ?? '',
           remarks: order.remarks ?? '',
@@ -184,6 +181,36 @@ export default function OrderForm({ order, onSaved, onCancel }) {
   const buyerId = watch('buyerId');
   const styleId = watch('styleId');
   const excessPctInput = watch('excessPctInput');
+
+  useKeepDraft(draft, { values: watch(), gridMode, grid });
+
+  /*
+   * THE EXCESS BAND COMES FROM THE EXCESS RULES, not from this file.
+   *
+   * Up to the band the excess is granted on entry; above it the Director
+   * decides; past the ceiling it is refused. The server resolves that from the
+   * BUYER_ORDER rule (an order or buyer rule first), and this asks it for the
+   * same figures - so a band changed on the Excess Rules screen changes what
+   * this form asks for. The server refuses either way; this only decides when
+   * to ask for a justification.
+   */
+  const [excessPolicy, setExcessPolicy] = useState(null);
+  useEffect(() => {
+    let live = true;
+    ordersApi
+      .excessPolicy({ buyerId: buyerId || undefined, orderId: order?.id })
+      .then((p) => live && setExcessPolicy(p))
+      .catch(() => live && setExcessPolicy(null));
+    return () => { live = false; };
+  }, [buyerId, order?.id]);
+
+  const bandPct = excessPolicy ? fractionToPct(excessPolicy.autoApprovedPct) : null;
+  const ceilingPct = excessPolicy?.hardCeilingPct != null ? fractionToPct(excessPolicy.hardCeilingPct) : null;
+  const excessNow = Number(excessPctInput || 0);
+  // Without the policy, ask - a justification nobody reads costs less than a refusal.
+  const excessNeedsDecision = excessPolicy
+    ? excessPolicy.requiresApproval && excessNow > bandPct
+    : excessNow > 0;
 
   useEffect(() => {
     buyersApi.options().then(setBuyerOptions).catch(loadFailed(setBuyerOptions, 'buyers'));
@@ -203,8 +230,11 @@ export default function OrderForm({ order, onSaved, onCancel }) {
   }, [buyerId]);
 
   // Defaults that the workbook marks "Auto": Bill To from the buyer, and
-  // currency / ship mode from the buyer's standing terms.
-  const buyerRef = useRef(null);
+  // ship mode from the buyer's standing terms. Currency is not one of them:
+  // orders are priced in rupees whatever the buyer's own currency is.
+  // A restored draft already holds the buyer's terms - possibly edited - so
+  // its buyer counts as filled in, not as a fresh pick to fill from.
+  const buyerRef = useRef(saved0?.values?.buyerId ?? null);
   useEffect(() => {
     if (!buyerId || !buyerOptions) return;
     const buyer = buyerOptions.find((b) => b.id === buyerId);
@@ -213,7 +243,6 @@ export default function OrderForm({ order, onSaved, onCancel }) {
     buyerRef.current = buyerId;
     if (isNew || !first) {
       setValue('billTo', [buyer.buyerName, buyer.address].filter(Boolean).join(', '));
-      if (buyer.currency) setValue('currency', buyer.currency);
       if (buyer.shipMode) setValue('shipMode', buyer.shipMode);
       if (buyer.priceTerms) setValue('priceTerms', buyer.priceTerms);
       if (buyer.paymentTerms) setValue('paymentTerms', buyer.paymentTerms);
@@ -263,7 +292,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
    *       actually changing the style re-fills anything.
    * ---------------------------------------------------------------------------
    */
-  const styleRef = useRef(null);
+  const styleRef = useRef(saved0?.values?.styleId ?? null);
   const filledRef = useRef({});
   useEffect(() => {
     if (!styleId || !styleOptions) return;
@@ -386,6 +415,20 @@ export default function OrderForm({ order, onSaved, onCancel }) {
 
   async function onSubmit(values) {
     setServerError('');
+    if (ceilingPct !== null && excessNow > ceilingPct) {
+      setError('excessPctInput', {
+        type: 'policy',
+        message: `No excess above ${ceilingPct}% can be approved on an order`,
+      });
+      return;
+    }
+    if (excessNeedsDecision && !values.excessJustification) {
+      setError('excessJustification', {
+        type: 'policy',
+        message: `A justification is required for an excess above ${bandPct ?? 0}%`,
+      });
+      return;
+    }
     if (gridMode) {
       const problem = gridProblem(grid);
       if (problem) {
@@ -413,7 +456,6 @@ export default function OrderForm({ order, onSaved, onCancel }) {
       exFactoryDate: values.exFactoryDate || null,
       priceTerms: values.priceTerms ?? '',
       paymentTerms: values.paymentTerms ?? '',
-      exchangeRate: values.exchangeRate ? values.exchangeRate : null,
       // The value is the server's: only the price per piece is sent.
       ...(multiLine ? {} : { unitPrice: values.unitPrice ? values.unitPrice : null }),
       // Only the requested excess is sent. effectiveQty and the approved
@@ -435,6 +477,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
 
     try {
       const saved = isNew ? await ordersApi.create(payload) : await ordersApi.update(order.id, payload);
+      draft.clear();
       onSaved(saved, isNew);
     } catch (e) {
       const fields = e.fieldErrors;
@@ -458,13 +501,6 @@ export default function OrderForm({ order, onSaved, onCancel }) {
 
   // Shown, never sent: the server derives the stored value the same way.
   const currency = watch('currency');
-  const isInr = String(currency ?? '').toUpperCase() === 'INR';
-  const qtyNow = Number(watch('orderQty'));
-  const priceNow = Number(watch('unitPrice'));
-  const valuePreview =
-    !multiLine && watch('unitPrice') && qtyNow > 0 && Number.isFinite(priceNow)
-      ? (qtyNow * priceNow).toLocaleString('en-IN', { maximumFractionDigits: 2 })
-      : null;
 
   return (
     <form onSubmit={handleSubmit(onSubmit)} noValidate>
@@ -473,22 +509,30 @@ export default function OrderForm({ order, onSaved, onCancel }) {
 
         {!isNew && order.excessApprovalStatus === 'APPROVED' && (
           <Alert kind="warning">
-            The excess on this order is approved. Changing the quantity or the excess sends it back
-            to the Director for a fresh decision.
+            Excess approved. Changing quantity or excess needs a fresh approval.
           </Alert>
         )}
 
         <div className="form-grid">
-          <div className="fieldset-title">Order</div>
+          {/*
+            ONE BOX FOR THE BUYER'S NUMBER, AND IT IS "BUYER PO NO".
 
-          <Field
-            label="Order No"
-            error={errors.orderNo?.message}
-            hint={isNew ? 'The buyer PO number. Left blank, the system issues one.' : undefined}
-            htmlFor="orderNo"
-          >
-            <TextInput id="orderNo" error={errors.orderNo} {...register('orderNo')} />
-          </Field>
+            Order No is this system's own number for the order, issued on save -
+            so a new order has no box for it, and an existing one shows it only
+            so it can be corrected. Its old hint called it "the buyer PO number"
+            while a separate Buyer PO No sat further down, and nobody could tell
+            which of the two to type into.
+          */}
+          {!isNew && (
+            <Field
+              label="Order No"
+              error={errors.orderNo?.message}
+              hint="This system's number for the order. The buyer's own is Buyer PO No."
+              htmlFor="orderNo"
+            >
+              <TextInput id="orderNo" error={errors.orderNo} {...register('orderNo')} />
+            </Field>
+          )}
 
           <Field label="Order Date" required error={errors.orderDate?.message} htmlFor="orderDate">
             <TextInput id="orderDate" type="date" error={errors.orderDate} {...register('orderDate')} />
@@ -500,8 +544,8 @@ export default function OrderForm({ order, onSaved, onCancel }) {
               options={buyerOptions ?? []}
               loading={buyerOptions === null}
               getValue={(b) => b.id}
-              getLabel={(b) => `${b.buyerName} (${b.buyerCode})`}
-              placeholder="Select buyer..."
+              getLabel={fmtBuyer}
+              placeholder="Select buyer…"
               error={errors.buyerId}
               value={buyerId ?? ''}
               {...register('buyerId')}
@@ -522,7 +566,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
               disabled={!buyerId}
               getValue={(s) => s.id}
               getLabel={(s) => `${s.styleNo} - ${s.styleDescription}`}
-              placeholder={buyerId ? 'Select style...' : 'Select a buyer first'}
+              placeholder={buyerId ? 'Select style…' : 'Select a buyer first'}
               error={errors.styleId}
               value={styleId ?? ''}
               {...register('styleId')}
@@ -540,8 +584,12 @@ export default function OrderForm({ order, onSaved, onCancel }) {
           </Field>
 
           {gridEligible && (
-            <div className="span-2 row" style={{ gap: 8, alignItems: 'center' }}>
-              <label className="row" style={{ gap: 6, alignItems: 'center' }}>
+            <div className="span-2 check-field">
+              <label
+                className="row"
+                style={{ gap: 6, alignItems: 'center' }}
+                title={styleId ? 'One style in several colors and sizes - each filled cell becomes an order line.' : 'Pick a style first.'}
+              >
                 <input
                   type="checkbox"
                   checked={gridMode}
@@ -561,13 +609,8 @@ export default function OrderForm({ order, onSaved, onCancel }) {
                     setGridMode(on);
                   }}
                 />
-                Enter as a colourway grid
+                Enter as a colorway grid
               </label>
-              <span className="hint">
-                {styleId
-                  ? 'One style in several colours and sizes - each filled cell becomes an order line.'
-                  : 'Pick a style first.'}
-              </span>
             </div>
           )}
 
@@ -630,22 +673,23 @@ export default function OrderForm({ order, onSaved, onCancel }) {
             entries with the one needed today missing. Recorded here so the
             number is booked once, on the order, instead of first appearing at
             Planning where somebody retypes it from an email.
+
+            Not on a NEW order, though: nothing is booked when an order is taken,
+            so the box only appears when the order is edited later, once it is.
           */}
-          <Field
-            label="Container No"
-            error={errors.containerNo?.message}
-            htmlFor="containerNo"
-            hint="As printed on the container. Leave blank until it is booked."
-          >
-            <TextInput id="containerNo" placeholder="e.g. MSKU7654321" {...register('containerNo')} />
-          </Field>
+          {!isNew && (
+            <Field
+              label="Container No"
+              error={errors.containerNo?.message}
+              htmlFor="containerNo"
+              hint="As printed on the container, once it is booked."
+            >
+              <TextInput id="containerNo" placeholder="e.g. MSKU7654321" {...register('containerNo')} />
+            </Field>
+          )}
 
           <Field label="Buyer Delivery Date" error={errors.buyerDeliveryDate?.message} htmlFor="deliveryDate">
             <TextInput id="deliveryDate" type="date" {...register('buyerDeliveryDate')} />
-          </Field>
-
-          <Field label="Bill To" hint="Defaults from the Buyer Master." className="span-2" htmlFor="billTo">
-            <TextArea id="billTo" rows={2} {...register('billTo')} />
           </Field>
 
           <Field
@@ -661,7 +705,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
             {shipToOptions.length > 0 && (
               <EnumSelect
                 id="shipTo-pick"
-                placeholder="Choose a known address..."
+                placeholder="Choose a known address…"
                 options={shipToOptions}
                 value={shipToOptions.some((o) => o.value === watch('shipTo')) ? watch('shipTo') : ''}
                 onChange={(e) => setValue('shipTo', e.target.value, { shouldDirty: true })}
@@ -700,15 +744,6 @@ export default function OrderForm({ order, onSaved, onCancel }) {
           <Field
             label={`Unit Price${currency ? ` (${currency})` : ''}`}
             error={errors.unitPrice?.message}
-            hint={
-              gridMode
-                ? 'Priced per colourway in the grid above.'
-                : multiLine
-                ? 'This order has several styles - price each line from the order screen.'
-                : valuePreview
-                  ? `Order value ${valuePreview}${currency ? ` ${currency}` : ''}`
-                  : 'Price per piece. Leave blank until it is agreed.'
-            }
             htmlFor="unitPrice"
           >
             <TextInput
@@ -722,37 +757,29 @@ export default function OrderForm({ order, onSaved, onCancel }) {
             />
           </Field>
 
-          <Field
-            label="Exchange Rate"
-            error={errors.exchangeRate?.message}
-            hint={isInr ? 'Not needed for an INR order.' : `Rupees per 1 ${currency || 'unit of currency'}.`}
-            htmlFor="exchangeRate"
-          >
-            <TextInput
-              id="exchangeRate"
-              type="number"
-              min="0"
-              step="0.0001"
-              disabled={isInr}
-              error={errors.exchangeRate}
-              {...register('exchangeRate')}
-            />
-          </Field>
-
-          <Field label="Price Terms" hint="Incoterm - FOB, CIF. Defaults from the buyer." htmlFor="priceTerms">
-            <TextInput id="priceTerms" {...register('priceTerms')} />
-          </Field>
-
-          <Field label="Payment Terms" hint="Defaults from the buyer." className="span-2" htmlFor="paymentTerms">
-            <TextInput id="paymentTerms" {...register('paymentTerms')} />
-          </Field>
+          {/* Filled from the Buyer Master when the buyer is chosen, so folded:
+              opened only to change it for this one order. Price and payment
+              terms are still copied from the buyer and saved, just not shown. */}
+          <CollapsibleSection title="Buyer terms" summary="Bill To, from the buyer">
+            <Field label="Bill To" hint="Defaults from the Buyer Master." className="span-2" htmlFor="billTo">
+              <TextArea id="billTo" rows={2} {...register('billTo')} />
+            </Field>
+          </CollapsibleSection>
 
           <div className="fieldset-title">Excess &mdash; approved by the Director</div>
 
           <Field
             label="Excess %"
             error={errors.excessPctInput?.message}
-            hint="2 means 2%. The Director approves anything above zero."
+            hint={
+              excessPolicy
+                ? `2 means 2%. ${
+                    excessPolicy.requiresApproval
+                      ? `Up to ${bandPct}% is approved automatically; above that the Director decides`
+                      : 'Approved automatically'
+                  }${ceilingPct !== null ? `, and nothing above ${ceilingPct}% is allowed` : ''}.`
+                : '2 means 2%.'
+            }
             htmlFor="excessPct"
           >
             <SuffixInput
@@ -769,7 +796,7 @@ export default function OrderForm({ order, onSaved, onCancel }) {
 
           <Field
             label="Excess Justification"
-            required={excessRequested}
+            required={excessNeedsDecision}
             error={errors.excessJustification?.message}
             hint="Goes to the Director with the request."
             className="span-2"
@@ -778,18 +805,25 @@ export default function OrderForm({ order, onSaved, onCancel }) {
             <TextArea id="excessJustification" rows={2} disabled={!excessRequested} {...register('excessJustification')} />
           </Field>
 
-          <Field label="Remarks" className="span-2" htmlFor="remarks">
-            <TextArea id="remarks" rows={2} {...register('remarks')} />
-          </Field>
+          <CollapsibleField className="span-2">
+            <Field label="Remarks" htmlFor="remarks">
+              <TextArea id="remarks" rows={2} {...register('remarks')} />
+            </Field>
+          </CollapsibleField>
         </div>
       </div>
 
       <div className="modal-footer">
+        {draft.restored && (
+          <button type="button" className="btn btn-ghost draft-discard" onClick={draft.discard}>
+            Discard draft
+          </button>
+        )}
         <button type="button" className="btn" onClick={onCancel}>
           Cancel
         </button>
         <button type="submit" className="btn btn-primary" disabled={isSubmitting}>
-          {isSubmitting ? 'Saving...' : isNew ? 'Create order' : 'Save changes'}
+          {isSubmitting ? 'Saving…' : isNew ? 'Create order' : 'Save changes'}
         </button>
       </div>
     </form>

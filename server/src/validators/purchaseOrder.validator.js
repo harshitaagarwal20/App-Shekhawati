@@ -59,7 +59,6 @@ const poBody = z.object({
   /// Excel: "Accessories item" - shown only when Item = Accessories
   accessoriesItem: optionalText(80),
   /// Free-text type of the accessory - "4-hole horn, 18L" for a Button.
-  accessoryType: optionalText(120),
   /// Size as the vendor must supply it - "18L", "20 cm", "12 x 16". Free text.
   size: optionalText(500),
 
@@ -145,6 +144,14 @@ export const createPoDocumentSchema = z.object({
 export const updatePoSchema = poBody.partial();
 
 // --- The decision ----------------------------------------------------------
+
+export const closePoSchema = z.object({
+  reason: z.string().trim().min(3, 'Say why the rest is not coming').max(2000),
+});
+
+export const documentAddressSchema = z.object({
+  address: z.string().trim().min(3, 'Enter the delivery address').max(2000),
+});
 
 export const approvePoSchema = z.object({
   remarks: optionalText(2000),

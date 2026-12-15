@@ -12,7 +12,6 @@ import { ApiError } from '../utils/ApiError.js';
 import { searchFilter } from '../utils/http.js';
 
 export const SORTABLE = ['code', 'name', 'createdAt'];
-export const VALUE_SORTABLE = ['value', 'sortOrder', 'createdAt'];
 
 function projectList(row) {
   return {
@@ -222,9 +221,35 @@ export async function removeList(id, actorId) {
 
 // --- Values ----------------------------------------------------------------
 
+/** Case and repeated whitespace should not create a second dropdown choice. */
+function comparableListValue(listCode, value) {
+  const text = String(value ?? '').normalize('NFKC').trim().replace(/\s+/g, ' ');
+  const key = text.toLocaleLowerCase();
+  // A known duplicate in the historical ColorCode list. Keep this mapping
+  // local to dropdown maintenance too, so it cannot be reintroduced later.
+  if (listCode === 'ColorCode' && key === 'mid night blue') return 'midnight blue';
+  return key;
+}
+
+async function findEquivalentValue(listId, listCode, value, excludeId = null) {
+  const rows = await prisma.masterListValue.findMany({
+    where: { listId, ...(excludeId ? { id: { not: excludeId } } : {}) },
+    select: { id: true, value: true, deletedAt: true, isActive: true },
+  });
+  return rows.find((row) => comparableListValue(listCode, row.value) === comparableListValue(listCode, value));
+}
+
 export async function addValue(listId, input, actorId) {
   const list = await prisma.masterList.findFirst({ where: { id: listId, deletedAt: null } });
   if (!list) throw ApiError.notFound('Master list');
+
+  const equivalent = await findEquivalentValue(listId, list.code, input.value);
+  if (equivalent && equivalent.value !== input.value) {
+    throw ApiError.conflict(
+      `A matching value already exists: "${equivalent.value}". Use that spelling to keep records together.`,
+      { field: 'value', existingValue: equivalent.value },
+    );
+  }
 
   const existing = await prisma.masterListValue.findFirst({
     where: { listId, value: input.value },
@@ -272,6 +297,18 @@ export async function addValue(listId, input, actorId) {
 export async function updateValue(valueId, input, actorId) {
   const value = await prisma.masterListValue.findFirst({ where: { id: valueId, deletedAt: null } });
   if (!value) throw ApiError.notFound('List value');
+
+  if (input.value !== undefined && input.value !== value.value) {
+    const equivalent = await findEquivalentValue(value.listId, (await prisma.masterList.findFirst({
+      where: { id: value.listId }, select: { code: true },
+    }))?.code, input.value, valueId);
+    if (equivalent) {
+      throw ApiError.conflict(
+        `A matching value already exists: "${equivalent.value}". Use that spelling to keep records together.`,
+        { field: 'value', existingValue: equivalent.value },
+      );
+    }
+  }
 
   if (input.value && input.value !== value.value) {
     const clash = await prisma.masterListValue.findFirst({
@@ -433,42 +470,3 @@ export async function assertValueInList(
   );
 }
 
-/**
- * An accessory variety must be in the AccessoryVariety list AND belong to the
- * accessories item it is recorded against.
- *
- * Each variety carries its item in `attributes.item` ("4-hole horn 18L" is a
- * Button variety). Checking the list alone would let a zipper be recorded as
- * a button variety, which is two stock items for nobody's benefit. A value
- * with no item tagged - one imported from a file, say - fits any item.
- *
- * `allow` grandfathers what the row already holds, exactly as in
- * assertValueInList: the free text typed before varieties were a list, or a
- * variety since withdrawn, can be KEPT on an edit but never newly chosen.
- */
-export async function assertAccessoryVariety(
-  accessoriesItem,
-  accessoryType,
-  { field = 'accessoryType', allow = null } = {},
-) {
-  if (!accessoryType) return;
-  if (allow && (allow instanceof Set ? allow.has(accessoryType) : allow.includes(accessoryType))) return;
-
-  if (!accessoriesItem) {
-    throw ApiError.badRequest('Choose the accessories item before its variety.', { field });
-  }
-
-  await assertValueInList('AccessoryVariety', accessoryType, { field });
-
-  const hit = await prisma.masterListValue.findFirst({
-    where: { value: accessoryType, deletedAt: null, list: { code: 'AccessoryVariety', deletedAt: null } },
-    select: { attributes: true },
-  });
-  const owner = hit?.attributes?.item;
-  if (owner && owner !== accessoriesItem) {
-    throw ApiError.badRequest(
-      `"${accessoryType}" is a ${owner} variety, not a ${accessoriesItem} one.`,
-      { field },
-    );
-  }
-}

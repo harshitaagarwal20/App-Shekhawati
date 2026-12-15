@@ -14,11 +14,14 @@ nothing.
 
 | Where | What |
 |---|---|
-| Database | `UNIQUE` on `order_no`, `quotation_no`, `po_id`, `gate_pass_no`, `grn_no`, `issue_no`, `dye_issue_no`, `receipt_no`, `printing_no`, `scrutiny_no`, `approval_no`, `challan_no`, `roll_no`, `item_code`, `planning_no` |
+| Database | `UNIQUE` on `order_no`, `quotation_no`, `po_id`, `gate_pass_no`, `grn_no`, `issue_no`, `dye_issue_no`, `receipt_no`, `printing_no`, `scrutiny_no`, `approval_no`, `challan_no`, `roll_no` (per receipt), `item_code`, `planning_no` |
 | Database | `UNIQUE (purchase_order_id, bill_no)` on `grns` — one vendor bill is receipted once |
 | Database | `UNIQUE (order_id, COALESCE(container_no,''), round)` on `plan_approvals` — one order cannot have two version 2s |
 | Service | Every `create()` checks for the clash first and raises a sentence naming the document that already holds the number, rather than letting a constraint violation surface |
 | Numbering | `nextNumber()` uses `UPDATE … RETURNING` inside the caller's transaction, so two concurrent documents cannot take the same number |
+| Numbering | **Typed buyer order numbers.** A number typed in the sequence's own format (`SO-00034` while the counter is at 33) moves the counter past it — `advancePast()` — so it is never offered to anyone else. A drawn number skips any number a document already holds — `nextFreeNumber()` — so the next person to save is never refused for a number they did not type |
+| Validator | A typed order number is letters and digits, with `-` `/` `.` `_` or spaces between them, and no `..` — `optionalDocNo()` in `common.validator.js`, mirrored on the order form. `../../x<b>` is refused with 422 |
+| Service | **Buyer names.** `buyer.service` refuses a second live buyer whose name matches an existing one ignoring case and runs of spaces — pickers show the name, so `Aussie Carry Pty` and `aussie carry pty` could not be told apart. Applies to the bulk importer too, which writes through the same service. Not yet a database constraint: existing duplicates have to be merged first |
 
 Numbers are **never generated in React**. `documentNumber.service.js` is the
 only place a document number comes from, and it is server-side by construction.
@@ -29,10 +32,12 @@ only place a document number comes from, and it is server-side by construction.
 
 | Where | What |
 |---|---|
-| Database | `UNIQUE` on `fabric_rolls.roll_no` |
-| Service | `assertRollNoAvailable()` — checked before the write, and again inside the GRN transaction |
-| Service | `normaliseRolls()` refuses a single receipt that lists the same roll number twice |
-| Message | Names the GRN and vendor that already own the number, and says the number is never reused — including after deletion |
+| Rule | A roll number is unique **within one receipt**, not across all stock. Mills restart their roll numbers, so roll 250 for one buyer and roll 250 for another are both accepted |
+| Database | Partial `UNIQUE` on `fabric_rolls (grn_id, roll_no)`, live (not written-off) rolls only |
+| Service | `normaliseRolls()` refuses a GRN line that lists the same roll number twice; `createDocumentInternal()` refuses it across the lines of a multi-line receipt; `assertRollNoAvailable()` checks again inside the transaction |
+| Message | Names the receipt that already has the number |
+| Not checked | Opening-balance rolls (no GRN) |
+| Display | The fabric-issue roll picker shows the GRN next to the roll number, so repeated numbers read differently |
 
 ---
 
@@ -104,6 +109,14 @@ Covered by control 3, at both levels. The mobile screen additionally disables
 the Post button while the server's availability preview says no — a
 convenience, on top of a refusal that happens regardless.
 
+Fabric going **to a job worker** (dyeing, printing) also needs an approved job
+work order, and that order has to be for the **same buyer order** as the issue:
+
+| Where | What |
+|---|---|
+| Service | `fabricIssue.assertJobWorkAuthorised()` matches the roll, the process, the vendor **and the order**. Matching on roll and process alone let order A's dyeing job authorise fabric issued — and recorded — against order B. The refusal names the job and the order it was raised for. A job filed under no order still serves any order |
+| Service | `jobWork.create()` refuses a job whose named fabric issue was for a different order; `jobWork.update()` refuses moving a job to another order once fabric has gone out on it |
+
 ---
 
 ## 8. PO approval without required information
@@ -114,7 +127,7 @@ convenience, on top of a refusal that happens regardless.
 | Behaviour | Reports **every** missing field at once, so a buyer is not sent round the loop |
 | Service | Approval is also refused when the PO's quotation is no longer approved |
 | API | `editable.missingForApproval` tells the screen what is still needed |
-| Report | *Pending PO approvals* has a "Ready" column and a "Still needs" column |
+| Screen | Purchase orders awaiting approval are listed on the Approvals queue |
 
 An approved PO is an instruction sent to a vendor. A vendor cannot act on one
 that does not say where to deliver or what the tax code is.
@@ -136,8 +149,8 @@ that does not say where to deliver or what the tax code is.
 
 | Where | What |
 |---|---|
-| Service | Checks 3, 4 and 5 of nine: planning exists, plan approval exists, and the **latest** version is the approved one |
-| Service | All nine run again inside the posting transaction, against rows it has locked |
+| Service | Checks 3, 4 and 5 of eleven: planning exists, plan approval exists, and the **latest** version is the approved one |
+| Service | All eleven run again inside the posting transaction, against rows it has locked |
 | Database | `cutting_issues_needs_plan_approval` — a posted challan must carry a `plan_approval_id` |
 | UI | Only approved plan approvals are offered in the picker |
 
@@ -157,6 +170,7 @@ about.
 | Database | `excess_approvals_only_approved_is_consumed`, plus four CHECKs on the derived figures |
 | Configurable | Every threshold is a row in `excess_rules`. No percentage is compiled into the application |
 | Error codes | `EXCESS_APPROVAL_REQUIRED`, `EXCESS_BEYOND_CEILING` |
+| Service | **Cut pieces receipts.** The good pieces received for an order and style, across every receipt, may not pass what could ever go to stitching: the planned pieces (the order lines' ceiling where nothing is planned yet) plus the hard ceiling of the `CUTTING_ISSUE` excess rule — 1,050 on a 1,000-piece plan with the seeded 5%. Checked inside the receipt's transaction on create and on correction, so a mistyped 5,000 is refused at the receipt rather than surfacing later as a Cutting Issue that cannot be posted. A rule with no ceiling sets no limit here |
 
 GRN over-receipts are the one deliberate exception: the goods are physically in
 the yard, so they are **recorded** rather than refused — but never silently. The
@@ -198,7 +212,27 @@ Not one of the twelve, but the thing that makes the other twelve auditable.
 
 ---
 
+## 14. A defect found on the line that nobody acts on
+
+Inline QC (Phase 3). See [INLINE-QC-NOTES.md](INLINE-QC-NOTES.md).
+
+| Where | What |
+|---|---|
+| Service + `CHECK` | Pcs Checked is above 0, and Pcs Rejected is between 0 and Pcs Checked (`inline_qc_entries_pcs`) |
+| Service + `CHECK` | Operation and Size are given on a Size check and absent on a Workmanship check (`inline_qc_entries_size_fields`) |
+| Service | Rejected pieces need at least one defect, and any defect needs an Inform To person. A defect cannot be recorded without an owner |
+| Service | Inform To must be a login holding `INLINE_QC.RESOLVE` through a business role. Admin-only logins are not offered |
+| Service | Only the person named can mark a defect Resolved or reopen it (Admin excepted). Not the checker, and not another supervisor |
+| Service | The unit is the tailor's, and the order must have cutting posted to it. A check never covers more pieces than were cut for the unit |
+| Service | A supervisor reads only their own unit's checks and export, plus anything sent to them |
+| Audit | `inline_qc_entries` and `inline_qc_defects` are audited, so a defect removed in an edit, or a Resolved later undone, stays on record |
+
+---
+
 ## Where these are tested
+
+`test/inlineQc.rules.test.js` (no database) and `test/inlineQc.db.test.js`
+(over HTTP) cover control 14.
 
 `npm run test:rules` — 195 cases, no database. Covers every calculation, the
 transition tables, the navigation shape, the audit redaction and the

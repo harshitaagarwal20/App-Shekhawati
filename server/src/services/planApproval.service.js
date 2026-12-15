@@ -45,6 +45,7 @@ import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
 import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
 import { assertNotSelfApproval } from '../domain/makerChecker.js';
+import { istDate } from '../utils/dates.js';
 
 export const SORTABLE = [
   'approvalNo',
@@ -130,9 +131,6 @@ const LIST_INCLUDE = {
   lines: { where: { deletedAt: null }, select: { id: true, planType: true, plannedQty: true, uom: true } },
 };
 
-/** C7 - the three plan types, named once. */
-export const PLAN_TYPES = ['CUTTING', 'STITCHING', 'SHIPPING'];
-
 /**
  * What each plan type is, in words, for a screen to render.
  *
@@ -155,8 +153,8 @@ export const PLAN_TYPE_META = {
   SHIPPING: {
     label: 'Shipping plan',
     describes:
-      'How many pieces are planned to ship, in which container, and by when. A PLAN only - ' +
-      'this system has no dispatch module.',
+      'How many pieces are planned to ship, in which container, and by when. Dispatch ships ' +
+      'against it, container by container.',
   },
 };
 
@@ -176,7 +174,7 @@ export function lockState(approval) {
       locked: true,
       reason:
         `Version ${approval.round} was approved on ` +
-        `${approval.approvedDate ? new Date(approval.approvedDate).toISOString().slice(0, 10) : 'record'}. ` +
+        `${approval.approvedDate ? istDate(approval.approvedDate) : 'record'}. ` +
         'An approved plan is immutable - cutting can already have been issued against it. ' +
         'Raise a new version instead.',
     };
@@ -219,7 +217,8 @@ async function validateDropdowns(data) {
 async function resolveOrder(orderId) {
   const order = await prisma.buyerOrder.findFirst({
     where: { id: orderId, deletedAt: null },
-    select: { id: true, orderNo: true, status: true },
+    // styleId: the default style of a version that names none - see create().
+    select: { id: true, orderNo: true, status: true, styleId: true },
   });
   if (!order) throw ApiError.badRequest('Order does not exist', { field: 'orderId' });
   if (order.status === 'CANCELLED') {
@@ -235,7 +234,7 @@ async function resolvePlanning(planningId) {
   if (!planningId) return null;
   const plan = await prisma.planning.findFirst({
     where: { id: planningId, deletedAt: null },
-    select: { id: true, planNo: true, orderId: true, plannedQty: true },
+    select: { id: true, planNo: true, orderId: true, plannedQty: true, styleId: true },
   });
   if (!plan) throw ApiError.badRequest('Plan does not exist', { field: 'planningId' });
   return plan;
@@ -472,7 +471,9 @@ export async function create(input, actorId) {
          * would otherwise break, and the order's style IS the answer in every
          * case the office has today.
          */
-        styleId: input.styleId ?? order.styleId,
+        // The plan's own style first: on a multi-style order it names the
+        // line being approved, where the order header names only the first.
+        styleId: input.styleId ?? planning?.styleId ?? order.styleId,
         containerNo: input.containerNo ?? null,
         /**
          * C7 - THE THREE PLAN TYPES, AS LINES OF ONE VERSIONED HEADER.
@@ -771,7 +772,10 @@ export async function reject(id, { reason, rectificationRemarks }, actor) {
 export async function rectify(id, input, actor) {
   const rejected = await prisma.planApproval.findFirst({
     where: { id, deletedAt: null },
-    include: { order: { select: { id: true, orderNo: true, status: true } } },
+    include: {
+      order: { select: { id: true, orderNo: true, status: true, styleId: true } },
+      planning: { select: { styleId: true } },
+    },
   });
   if (!rejected) throw ApiError.notFound('Plan approval');
 
@@ -842,7 +846,8 @@ export async function rectify(id, input, actor) {
         orderId: rejected.orderId,
         // C7 - the successor plans for the same style. Carried forward rather
         // than re-derived, so a version chain cannot drift onto another style.
-        styleId: input.styleId ?? rejected.styleId,
+        // A version raised before create() filled the style in has none.
+        styleId: input.styleId ?? rejected.styleId ?? rejected.planning?.styleId ?? rejected.order.styleId,
         containerNo: input.containerNo ?? rejected.containerNo,
         preparedBy: input.preparedBy ?? rejected.preparedBy,
         submittedTo: input.submittedTo ?? rejected.submittedTo,

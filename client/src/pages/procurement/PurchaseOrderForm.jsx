@@ -37,9 +37,18 @@ import {
   useSubmit,
   useZodForm,
 } from '../../components/form.jsx';
-import { Alert, Field, Spinner, StationerySelect } from '../../components/ui.jsx';
-import { fmtNum, todayInput, toDateInput } from '../../utils/format.js';
+import {
+  Alert,
+  CollapsibleField,
+  CollapsibleSection,
+  EnumSelect,
+  Field,
+  Spinner,
+  StationerySelect,
+} from '../../components/ui.jsx';
+import { fmtBomMaterial, fmtNum, fmtOrderStyle, fmtVendor, toDateInput, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
+import ItemMasterSelect, { lineFromItem, useMasterItems } from '../../components/ItemMasterSelect.jsx';
 
 /**
  * The client's mirror of the server schema.
@@ -64,7 +73,7 @@ const schema = z.object({
   item: z.string().min(1, 'Choose an item'),
   subCategory: z.string().optional(),
   accessoriesItem: z.string().optional(),
-  accessoryType: z.string().max(120, 'At most 120 characters').optional(),
+  count: z.string().optional(),
   size: z.string().max(500, 'At most 500 characters').optional(),
   uom: z.string().min(1, 'Choose a UOM'),
   orderQty: z.coerce.number().positive('Quantity must be greater than zero'),
@@ -90,14 +99,25 @@ const schema = z.object({
  */
 const ORDER_MODES = [
   { value: '', label: 'Choose how this PO is bounded…' },
-  { value: 'AS_PER_STYLE', label: 'As per style — capped by the BOM requirement' },
-  { value: 'BULK', label: 'Bulk — deliberately not capped' },
+  { value: 'AS_PER_STYLE', label: 'As per style: capped by the BOM requirement' },
+  { value: 'BULK', label: 'Bulk: deliberately not capped' },
 ];
 
 /** Percent in the form, fraction on the wire. The server stores fractions. */
 const pctToFraction = (pct) => (pct === '' || pct === undefined ? undefined : String(Number(pct) / 100));
 
-export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) {
+/** Whether a quotation quotes what the form has chosen: this order, this item. */
+const quotationFits = (q, { orderId, item, subCategory, accessoriesItem }) =>
+  (!orderId || q.order?.id === orderId)
+  && q.item === item
+  && (!subCategory || q.subCategory === subCategory)
+  && (!accessoriesItem || q.accessoriesItem === accessoriesItem);
+
+/** "QT-002 — Rajasthan Fabrics — 10 oz @ 100.0000": who is quoting what, at what. */
+const fmtQuotationOption = (q) =>
+  `${q.quotationNo}, ${q.vendor?.vendorName ?? ''}, ${q.subCategory || q.accessoriesItem || q.item} @ ${fmtNum(q.rateQuoted, { decimals: 4 })}`;
+
+export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel, onAddItem }) {
   const isNew = !purchaseOrder;
 
   const form = useZodForm(schema, {
@@ -111,7 +131,7 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
     item: purchaseOrder?.item ?? '',
     subCategory: purchaseOrder?.subCategory ?? '',
     accessoriesItem: purchaseOrder?.accessoriesItem ?? '',
-    accessoryType: purchaseOrder?.accessoryType ?? '',
+    count: purchaseOrder?.count ?? '',
     size: purchaseOrder?.size ?? '',
     uom: purchaseOrder?.uom ?? '',
     orderQty: purchaseOrder?.orderQty ?? '',
@@ -149,17 +169,14 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
   const orderMode = form.watch('orderMode');
 
   // Only APPROVED quotations may become a PO - that is what the authorisation
-  // step is for - so the dropdown asks for approved ones only.
+  // step is for - so the dropdown asks for approved ones only. Every vendor's,
+  // cheapest first: the vendor follows from the quotation chosen, not before it.
   useEffect(() => {
-    if (!vendorId) {
-      setQuotationOptions([]);
-      return;
-    }
     quotationsApi
-      .options({ vendorId, orderId: orderId || undefined, approvedOnly: 'true' })
+      .options({ orderId: orderId || undefined, approvedOnly: 'true' })
       .then(setQuotationOptions)
       .catch(loadFailed(setQuotationOptions, 'quotations'));
-  }, [vendorId, orderId]);
+  }, [orderId]);
 
   /**
    * Ask the SERVER for the amount and both ceilings. Debounced, because it
@@ -216,7 +233,7 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
         item: values.item,
         subCategory: values.subCategory || null,
         accessoriesItem: values.accessoriesItem || null,
-        accessoryType: values.accessoryType || null,
+        count: values.count || null,
         size: values.size?.trim() || null,
         uom: values.uom,
         orderQty: String(values.orderQty),
@@ -239,6 +256,17 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
 
   const isAccessory = item === 'Accessories' || Boolean(accessoriesItem);
   const isStationery = item === 'Stationery';
+  const isFabric = item === 'Fabric';
+
+  /** What the folded Specification already holds, e.g. "HSN 5208 · 240 GSM · Navy". */
+  const hsnCode = form.watch('hsnCode');
+  const gsm = form.watch('gsm');
+  const specSummary = [
+    hsnCode && `HSN ${hsnCode}`,
+    gsm && `${gsm} GSM`,
+    form.watch('content'),
+    form.watch('colorCode'),
+  ].filter(Boolean).join(', ');
 
   /*
    * A HIDDEN FIELD MUST NOT KEEP ITS VALUE.
@@ -263,7 +291,6 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
       ['gsm', !accessory && !stationery],
       ['content', !accessory && !stationery],
       ['accessoriesItem', accessory],
-      ['accessoryType', accessory],
     ]) {
       if (!keep && form.getValues(field)) {
         form.setValue(field, '', { shouldDirty: true });
@@ -288,16 +315,141 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
   }, [isStationery, form]);
 
   /*
-   * A variety belongs to one accessories item: a button variety means nothing
-   * on a zipper. Cleared when the item CHANGES, not on the first render, so a
-   * PO opened for edit keeps what it was saved with.
+   * THE ITEM COMES FROM THE ITEM MASTER.
+   *
+   * Picking one sets every column that says what is bought. The marker the
+   * effect above compares against is moved first, so it reads the new
+   * stationery article as chosen, not as a change to clear.
    */
-  const lastAccessory = useRef(accessoriesItem);
+  const masterItems = useMasterItems();
+  function pickItem(i) {
+    lastStationery.current = i.itemCategory === 'Stationery';
+    for (const [k, v] of Object.entries(lineFromItem(i, { hsnCode: form.getValues('hsnCode') }))) {
+      form.setValue(k, v ?? '', { shouldDirty: true, shouldValidate: k === 'item' || k === 'uom' });
+    }
+  }
+
+  /*
+   * WHAT THE QUOTATION ALREADY SAYS IS NOT RETYPED.
+   *
+   * Choosing a quotation fills the vendor, the item, its detail, the UOM, the
+   * quantity and the rate from it. Only on a CHANGE, so a PO opened for edit
+   * keeps what it was saved with.
+   *
+   * The ref above is moved to the quotation's value first: its effect clears
+   * the sub category when the item kind changes, which would otherwise wipe
+   * what was just filled in.
+   */
+  const quotationId = form.watch('quotationId');
+  const lastQuotation = useRef(quotationId);
   useEffect(() => {
-    if (lastAccessory.current === accessoriesItem) return;
-    lastAccessory.current = accessoriesItem;
-    if (form.getValues('accessoryType')) form.setValue('accessoryType', '', { shouldDirty: true });
-  }, [accessoriesItem, form]);
+    if (lastQuotation.current === quotationId) return;
+    lastQuotation.current = quotationId;
+    const q = quotationOptions.find((o) => o.id === quotationId);
+    if (!q) return;
+    lastStationery.current = q.item === 'Stationery';
+    const opts = { shouldDirty: true, shouldValidate: true };
+    form.setValue('vendorId', q.vendor?.id ?? '', opts);
+    form.setValue('item', q.item ?? '', opts);
+    form.setValue('subCategory', q.subCategory ?? '', opts);
+    form.setValue('accessoriesItem', q.accessoriesItem ?? '', opts);
+    form.setValue('uom', q.uom ?? '', opts);
+    form.setValue('orderQty', q.qty ?? '', opts);
+    form.setValue('rate', q.rateQuoted ?? '', opts);
+  }, [quotationId, quotationOptions, form]);
+
+  /*
+   * The quotations open to this order and item. The one already on the PO stays
+   * listed even if it no longer matches, so editing an older PO still shows it.
+   */
+  const wantedQuotation = { orderId, item, subCategory, accessoriesItem };
+  const quotationChoices = quotationOptions.filter(
+    (q) => q.id === quotationId || (item && quotationFits(q, wantedQuotation)),
+  );
+
+  /* Moving to another order or item leaves a chosen quotation behind. */
+  const quotationScope = [orderId, item, subCategory, accessoriesItem].join('|');
+  const lastQuotationScope = useRef(quotationScope);
+  useEffect(() => {
+    if (lastQuotationScope.current === quotationScope) return;
+    lastQuotationScope.current = quotationScope;
+    const q = quotationOptions.find((o) => o.id === form.getValues('quotationId'));
+    if (q && !quotationFits(q, form.getValues())) form.setValue('quotationId', '', { shouldDirty: true });
+  }, [quotationScope, quotationOptions, form]);
+
+  /*
+   * The buyer order already carries the container and the color, so choosing
+   * it fills both. Only what the order actually holds is written - a blank on
+   * the order does not erase something typed here.
+   */
+  /*
+   * The delivery address starts as the vendor's, from the Vendor Master. Only
+   * on a CHANGE of vendor, so a PO opened for edit keeps the address it has.
+   */
+  const lastVendor = useRef(vendorId);
+  useEffect(() => {
+    if (lastVendor.current === vendorId) return;
+    lastVendor.current = vendorId;
+    const v = vendorOptions?.find((x) => x.id === vendorId);
+    if (v?.address) form.setValue('address', v.address, { shouldDirty: true });
+    // The server refuses a quotation on another vendor's PO.
+    const q = quotationOptions.find((o) => o.id === form.getValues('quotationId'));
+    if (q && q.vendor?.id !== vendorId) form.setValue('quotationId', '', { shouldDirty: true });
+  }, [vendorId, vendorOptions, quotationOptions, form]);
+
+  const lastOrder = useRef(orderId);
+  useEffect(() => {
+    if (lastOrder.current === orderId) return;
+    lastOrder.current = orderId;
+    const o = orderOptions?.find((x) => x.id === orderId);
+    if (!o) return;
+    if (o.containerNo) form.setValue('containerNo', o.containerNo, { shouldDirty: true });
+    if (o.colorCode) form.setValue('colorCode', o.colorCode, { shouldDirty: true });
+  }, [orderId, orderOptions, form]);
+
+  /*
+   * ORDERED AS PER STYLE, THE MATERIAL COMES FROM THE BOM.
+   *
+   * The order's styles already say what has to be bought and how much, so the
+   * buyer picks a BOM material instead of retyping its item, detail, UOM and
+   * quantity. The quantity is the server's requirement for the effective
+   * order quantity, wastage included - the figure the order screen shows.
+   */
+  const [materials, setMaterials] = useState([]);
+  const [bomPick, setBomPick] = useState('');
+  useEffect(() => {
+    setBomPick('');
+    if (orderMode !== 'AS_PER_STYLE' || !orderId) {
+      setMaterials([]);
+      return;
+    }
+    let live = true;
+    ordersApi
+      .get(orderId)
+      .then((o) => live && setMaterials(o.materials ?? []))
+      .catch(() => live && setMaterials([]));
+    return () => {
+      live = false;
+    };
+  }, [orderMode, orderId]);
+
+  function fillFromBom(value) {
+    setBomPick(value);
+    const m = materials[Number(value)];
+    if (value === '' || !m) return;
+    // As for the quotation: move the ref first so its effect does not wipe
+    // the sub category just filled in.
+    lastStationery.current = false;
+    const opts = { shouldDirty: true, shouldValidate: true };
+    form.setValue('item', m.itemCategory, opts);
+    form.setValue('subCategory', m.subCategory ?? '', opts);
+    form.setValue('accessoriesItem', m.accessoriesItem ?? '', opts);
+    form.setValue('uom', m.uom, opts);
+    form.setValue('orderQty', m.qty, opts);
+    for (const f of ['colorCode', 'gsm', 'content', 'hsnCode']) {
+      if (m[f]) form.setValue(f, m[f], { shouldDirty: true });
+    }
+  }
 
   return (
     <FormShell
@@ -306,41 +458,35 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
       onDismissBanner={() => setBanner('')}
       busy={busy}
       submitLabel={isNew ? 'Raise purchase order' : 'Save changes'}
-      busyLabel={isNew ? 'Raising...' : 'Saving...'}
+      busyLabel={isNew ? 'Raising…' : 'Saving…'}
       onCancel={onCancel}
       footerNote={
         preview?.nextPoId && isNew
-          ? `Will be numbered ${preview.nextPoId} — the vendor's own series.`
+          ? `Will be numbered ${preview.nextPoId}, the vendor's own series.`
           : undefined
+      }
+      extraActions={
+        // A second item makes it a multi-item PO: the grid takes over, with
+        // everything typed here carried across as its first line.
+        isNew && onAddItem && (
+          <button type="button" className="btn" disabled={busy} onClick={() => onAddItem(form.getValues())}>
+            Add an item
+          </button>
+        )
       }
     >
       {!isNew && purchaseOrder.decided && (
         <Alert kind="warning">
-          This PO was already {purchaseOrder.approvalStatus.toLowerCase()}. Reopen it before
-          changing it, or raise a fresh one.
+          Already {purchaseOrder.approvalStatus.toLowerCase()}. Reopen it to make changes.
         </Alert>
       )}
 
       <div className="form-grid">
-        <FieldGroup title="Purchase order">
-          <RHFInput
-            form={form}
-            name="poId"
-            label="PO ID"
-            hint={isNew ? 'Left blank, the vendor series issues one (RF-001).' : undefined}
-          />
+        <>
+          {/* A new PO is numbered by the vendor's series (RF-001), so the box
+              only appears once there is a number to correct. */}
+          {!isNew && <RHFInput form={form} name="poId" label="PO ID" />}
           <RHFInput form={form} name="poDate" label="Date" type="date" required />
-
-          <RHFRecordSelect
-            form={form}
-            name="vendorId"
-            label="Vendor Name"
-            required
-            options={vendorOptions}
-            loading={vendorOptions === null}
-            getLabel={(v) => `${v.vendorName} (${v.vendorCode})`}
-            placeholder="Select vendor..."
-          />
 
           <RHFRecordSelect
             form={form}
@@ -349,8 +495,79 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
             hint="The buyer order this PO procures for."
             options={orderOptions}
             loading={orderOptions === null}
-            getLabel={(o) => `${o.orderNo} — ${o.style?.styleNo ?? ''}`}
+            getLabel={fmtOrderStyle}
             placeholder="No order reference"
+          />
+
+          {/* What is bought is an Item Master item; it fills the columns below,
+              which are shown but not chosen separately. */}
+          <Field label="Item (Item Master)" htmlFor="masterItem" required error={form.formState.errors.item?.message}>
+            <ItemMasterSelect id="masterItem" items={masterItems} line={form.watch()} onPick={pickItem} />
+          </Field>
+          {/*
+            The two halves of "what is it", and only one of them applies.
+            Sub Category is a fabric weight; Accessories Item is a piece of
+            trim. Asking for both on every order is what filled the detail
+            screen with dashes - and the Accessories Item hint already claimed
+            it appeared "when the item is an accessory", which it did not.
+          */}
+          {isStationery && (
+            <Field label="Stationery Item" htmlFor="subCategory" required
+              error={form.formState.errors.subCategory?.message}
+              hint="Not listed? + New adds it.">
+              <StationerySelect
+                disabled
+                id="subCategory"
+                value={form.watch('subCategory') ?? ''}
+                currentValue={form.watch('subCategory')}
+                onChange={(e) => form.setValue('subCategory', e.target.value, { shouldDirty: true, shouldValidate: true })}
+              />
+            </Field>
+          )}
+          {!isAccessory && !isStationery && (
+            <RHFMasterSelect
+              form={form}
+              name="subCategory"
+              label="Sub Category"
+              listCode="FabricSubCat"
+              disabled
+            />
+          )}
+          {isAccessory && (
+            <RHFMasterSelect
+              form={form}
+              name="accessoriesItem"
+              label="Accessories Item"
+              listCode="AccessoriesItem"
+              disabled
+            />
+          )}
+
+          <RHFRecordSelect
+            form={form}
+            name="quotationId"
+            label="Quotation No"
+            hint="Only approved quotations can become a purchase order."
+            options={quotationChoices}
+            getLabel={fmtQuotationOption}
+            disabled={!item}
+            placeholder={item ? 'No quotation reference' : 'Choose the item first'}
+            noOptionsLabel={
+              item
+                ? `No approved quotation for this item${orderId ? ' and order' : ''}`
+                : 'Choose the item first'
+            }
+          />
+
+          <RHFRecordSelect
+            form={form}
+            name="vendorId"
+            label="Vendor Name"
+            required
+            options={vendorOptions}
+            loading={vendorOptions === null}
+            getLabel={fmtVendor}
+            placeholder="Select vendor…"
           />
 
           {/*
@@ -366,22 +583,6 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
             hint="The shipment this material is bought for. As printed on the container."
           />
 
-          <RHFRecordSelect
-            form={form}
-            name="quotationId"
-            label="Quotation No"
-            hint="Only approved quotations can become a purchase order."
-            options={quotationOptions}
-            getLabel={(q) => `${q.quotationNo} — ${q.item} @ ${fmtNum(q.rateQuoted, { decimals: 4 })}`}
-            disabled={!vendorId}
-            placeholder={vendorId ? 'No quotation reference' : 'Choose a vendor first'}
-            noOptionsLabel={
-              vendorId
-                ? 'This vendor has no quotation on file'
-                : 'Choose a vendor first - quotations belong to a vendor'
-            }
-          />
-
           {isStationery ? (
             <Field label="Order mode" hint="Stationery is not bought against a style, so it is always bulk.">
               <div style={{ padding: '6px 0' }}>Bulk</div>
@@ -394,63 +595,24 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
               required
               includeBlank={false}
               options={ORDER_MODES}
-              hint="As per style caps the quantity at the BOM requirement plus the tolerance. Bulk is exempt — deliberately, and it is recorded as a choice."
+              hint="As per style caps the quantity at the BOM requirement plus the tolerance. Bulk is exempt deliberately, and it is recorded as a choice."
             />
           )}
-        </FieldGroup>
+        </>
 
         <FieldGroup title="What is being bought">
-          <RHFMasterSelect form={form} name="item" label="Item" listCode="ItemCategory" required />
-          {/*
-            The two halves of "what is it", and only one of them applies.
-            Sub Category is a fabric weight; Accessories Item is a piece of
-            trim. Asking for both on every order is what filled the detail
-            screen with dashes - and the Accessories Item hint already claimed
-            it appeared "when the item is an accessory", which it did not.
-          */}
-          {isStationery && (
-            <Field label="Stationery Item" htmlFor="subCategory" required
-              error={form.formState.errors.subCategory?.message}
-              hint="Not listed? + New adds it.">
-              <StationerySelect
-                id="subCategory"
-                value={form.watch('subCategory') ?? ''}
-                currentValue={form.watch('subCategory')}
-                onChange={(e) => form.setValue('subCategory', e.target.value, { shouldDirty: true, shouldValidate: true })}
+          {materials.length > 0 && (
+            <Field label="From BOM" htmlFor="bomMaterial">
+              <EnumSelect
+                id="bomMaterial"
+                options={materials.map((m, i) => ({ value: String(i), label: fmtBomMaterial(m) }))}
+                placeholder="Select material…"
+                value={bomPick}
+                onChange={(e) => fillFromBom(e.target.value)}
               />
             </Field>
           )}
-          {!isAccessory && !isStationery && (
-            <RHFMasterSelect
-              form={form}
-              name="subCategory"
-              label="Sub Category"
-              listCode="FabricSubCat"
-              hint="Fabric detail, e.g. 10 oz."
-            />
-          )}
-          {isAccessory && (
-            <RHFMasterSelect
-              form={form}
-              name="accessoriesItem"
-              label="Accessories Item"
-              listCode="AccessoriesItem"
-            />
-          )}
-          {isAccessory && (
-            <RHFMasterSelect
-              form={form}
-              name="accessoryType"
-              label="Variety"
-              listCode="AccessoryVariety"
-              filter={(v) => !v.attributes?.item || v.attributes.item === accessoriesItem}
-              disabled={!accessoriesItem}
-              placeholder={accessoriesItem ? 'Select variety...' : 'Choose the item first'}
-              hint="Which one - e.g. for a Button: 4-hole horn 18L. Add new ones in Dropdown Lists."
-            />
-          )}
-          <RHFInput form={form} name="size" label="Size" hint="As the vendor must supply it, e.g. 20 cm, 18L, 12 x 16." />
-          <RHFMasterSelect form={form} name="uom" label="UOM" listCode="UOM" required />
+          <RHFMasterSelect form={form} name="uom" label="UOM" listCode="UOM" required disabled />
           {/* The BOM average is what bounds this box, so it is quoted on it. */}
           <RHFQty
             form={form}
@@ -474,33 +636,41 @@ export default function PurchaseOrderForm({ purchaseOrder, onSaved, onCancel }) 
             min="0"
             hint={
               preview?.excess
-                ? `Ceiling ${preview.excess.ceilingPct}% — ${preview.excess.rule}`
+                ? `Ceiling ${preview.excess.ceilingPct}%: ${preview.excess.rule}`
                 : isAccessory
                   ? 'Accessories are held tighter than materials.'
                   : undefined
             }
           />
-        </FieldGroup>
-
-        <FieldGroup title="Specification">
-          <RHFInput form={form} name="hsnCode" label="HSN Code" />
-          {/* GSM and Content describe cloth. A zip or a pen has neither. */}
-          {!isAccessory && !isStationery && (
+          {/* Fabric cannot be approved without these, so they are not folded. */}
+          {isFabric && (
             <>
-              <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" />
-              <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" />
+              <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" required disabled />
+              <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" required disabled />
+              <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" required disabled />
             </>
           )}
-          <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" />
-          <RHFTextArea
-            form={form}
-            name="address"
-            label="Address"
-            hint="Left blank, the vendor's current address is snapshotted onto the PO."
-            className="span-2"
-          />
-          <RHFTextArea form={form} name="remarks" label="Remarks" className="span-2" />
         </FieldGroup>
+
+        {/* All optional, so folded; the title line says what is already set. */}
+        <CollapsibleSection title="Specification" summary={specSummary || 'optional'}>
+          <RHFInput form={form} name="hsnCode" label="HSN Code" />
+          {/* GSM and Content describe cloth. A zip or a pen has neither. */}
+          {!isAccessory && !isStationery && !isFabric && (
+            <>
+              <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" disabled />
+              <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" disabled />
+            </>
+          )}
+          {!isFabric && <RHFMasterSelect form={form} name="colorCode" label="Color code" listCode="ColorCode" disabled />}
+        </CollapsibleSection>
+
+        {/* Filled from the vendor when one is chosen, editable either way.
+            Approval refuses a PO without it. */}
+        <RHFTextArea form={form} name="address" label="Delivery address" className="span-2" required />
+        <CollapsibleField className="span-2">
+          <RHFTextArea form={form} name="remarks" label="Remarks" />
+        </CollapsibleField>
       </div>
 
       <ServerFigures preview={preview} loading={previewing} />
@@ -518,7 +688,7 @@ function ServerFigures({ preview, loading }) {
   if (loading && !preview) {
     return (
       <div style={{ marginTop: 16 }}>
-        <Spinner label="Checking the amount and the ceilings..." />
+        <Spinner label="Checking the amount and the ceilings…" />
       </div>
     );
   }

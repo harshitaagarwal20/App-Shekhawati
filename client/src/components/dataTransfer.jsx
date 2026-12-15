@@ -36,37 +36,12 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { dataExports, dataImports } from '../services/erp.js';
 import { Alert, Modal, Spinner } from './ui.jsx';
 import { useIsMounted } from '../hooks/useIsMounted.js';
+import { catalogueOnce } from '../services/dataTransferCache.js';
+import { isXlsxName, readXlsxRows } from '../utils/xlsxRead.js';
 
 // ===========================================================================
-//  THE CATALOGUES
+//  THE CATALOGUES - cached in services/dataTransferCache.js
 // ===========================================================================
-
-/**
- * One request per catalogue per session, shared by every button.
- *
- * Held in a module variable rather than in React state because it is the same
- * answer for every screen and it does not change while the user is signed in -
- * their permissions are re-read server-side on every request anyway, so the
- * worst a stale catalogue can do is show a button whose action is then refused
- * with a sentence saying why.
- */
-const cache = { exports: null, imports: null };
-
-function catalogueOnce(which, fetcher) {
-  cache[which] ??= fetcher().catch(() => {
-    // A catalogue that will not load hides the buttons rather than breaking
-    // the screen they sit on. Exporting is never the reason someone opened it.
-    cache[which] = null;
-    return null;
-  });
-  return cache[which];
-}
-
-/** Resets the cached catalogues. Called on sign-out. */
-export function forgetDataTransferCatalogues() {
-  cache.exports = null;
-  cache.imports = null;
-}
 
 function useCatalogueEntry(which, key, fetcher, read) {
   const [entry, setEntry] = useState(null);
@@ -153,7 +128,7 @@ export function ExportButton({ dataset, params = {}, rowCount, label = 'Export C
             : 'Downloads every row this table is showing, not just this page.'
         }
       >
-        {busy ? 'Preparing...' : label}
+        {busy ? 'Preparing…' : label}
       </button>
       {status && (
         <span className={status.kind === 'error' ? 'err' : 'muted'} role="status">
@@ -272,8 +247,12 @@ function parseCsvText(text) {
   return rows;
 }
 
-function buildPreview(text, fields) {
-  const rows = parseCsvText(text);
+/** The file's rows - an Excel file or CSV text - for the preview. */
+async function readRows(file) {
+  return isXlsxName(file.name) ? readXlsxRows(file) : parseCsvText(await file.text());
+}
+
+function buildPreview(rows, fields) {
   const headers = (rows[0] ?? []).map((h) => String(h ?? '').trim());
   const data = rows.slice(1).filter((r) => r.some((c) => String(c).trim() !== ''));
 
@@ -357,9 +336,8 @@ function ImportDialog({ master, entry, onClose, onImported }) {
       return undefined;
     }
     let live = true;
-    file
-      .text()
-      .then((text) => live && isMounted.current && setPreview(buildPreview(text, spec.fields ?? [])))
+    readRows(file)
+      .then((rows) => live && isMounted.current && setPreview(buildPreview(rows, spec.fields ?? [])))
       .catch(() => live && isMounted.current && setPreview(null));
     return () => {
       live = false;
@@ -443,7 +421,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
       };
 
   let importLabel = 'Import';
-  if (busy && clean) importLabel = 'Importing...';
+  if (busy && clean) importLabel = 'Importing…';
   else if (clean) importLabel = `Import ${willChange.toLocaleString('en-IN')} row(s)`;
 
   return (
@@ -462,7 +440,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
                 {file ? 'Load another file' : 'Load File'}
               </button>
               <button type="button" className="btn" onClick={test} disabled={!file || locked}>
-                {busy && !report ? 'Testing...' : 'Test'}
+                {busy && !report ? 'Testing…' : 'Test'}
               </button>
               <button
                 type="button"
@@ -487,8 +465,8 @@ function ImportDialog({ master, entry, onClose, onImported }) {
           id="import-file"
           className="imp-file-input"
           type="file"
-          accept=".csv,text/csv"
-          aria-label="CSV file"
+          accept=".xlsx,.csv,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          aria-label="Excel or CSV file"
           disabled={locked}
           onChange={(e) => {
             chooseFile(e.target.files?.[0] ?? null);
@@ -500,7 +478,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
       {error && <Alert kind="error">{error}</Alert>}
       {report && <ImportReport report={report} done={done} />}
 
-      {!spec && !error && <Spinner label="Loading the columns..." />}
+      {!spec && !error && <Spinner label="Loading the columns…" />}
 
       {/* ---- No file yet: the drop zone ------------------------------- */}
       {spec && !file && (
@@ -511,7 +489,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
           role="presentation"
         >
           <div className="imp-drop-icon" aria-hidden="true">&#8683;</div>
-          <div className="imp-drop-title">Upload a CSV file to import {entry.title.toLowerCase()}</div>
+          <div className="imp-drop-title">Upload an Excel or CSV file to import {entry.title.toLowerCase()}</div>
           <div className="imp-drop-sub">
             Drop it here, or click <strong>Load File</strong>.
           </div>
@@ -545,7 +523,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
               <div className="imp-file-name" title={file.name}>{file.name}</div>
               <div className="muted imp-small">
                 {formatSize(file.size)}
-                {preview ? ` · ${preview.rowCount.toLocaleString('en-IN')} row(s)` : ''}
+                {preview ? `, ${preview.rowCount.toLocaleString('en-IN')} row(s)` : ''}
               </div>
             </div>
 
@@ -580,7 +558,7 @@ function ImportDialog({ master, entry, onClose, onImported }) {
           </aside>
 
           <div className="imp-main">
-            {!preview && <Spinner label="Reading the file..." />}
+            {!preview && <Spinner label="Reading the file…" />}
             {preview && <MappingTable preview={preview} title={entry.title} />}
           </div>
         </div>
@@ -710,13 +688,13 @@ function IssueTable({ issues, truncated }) {
               <td className="num">{issue.line}</td>
               <td className="code">{issue.identity}</td>
               <td>{issue.field ?? '-'}</td>
-              <td>{issue.message}</td>
+              <td className="wrap">{issue.message}</td>
             </tr>
           ))}
           {truncated > 0 && (
             <tr>
               <td colSpan={4} className="muted">
-                ...and {truncated.toLocaleString('en-IN')} more. Fix these first - the rest are
+                …and {truncated.toLocaleString('en-IN')} more. Fix these first - the rest are
                 often the same mistake.
               </td>
             </tr>

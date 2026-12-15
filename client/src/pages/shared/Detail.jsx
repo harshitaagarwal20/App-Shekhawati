@@ -9,7 +9,6 @@
  */
 
 import { Link } from 'react-router-dom';
-import TableWrap from '../../components/TableWrap.jsx';
 
 /** A labelled read-only value. */
 /**
@@ -48,7 +47,7 @@ export function Detail({ label, value, sub, mono, className = '', showEmpty = fa
   return (
     <div className={`field ${className}`}>
       <label>{label}</label>
-      <div className={mono ? 'mono' : ''} style={{ paddingTop: 2 }}>
+      <div className={`detail-value${mono ? ' mono' : ''}`}>
         {isEmpty ? <span className="faint">-</span> : value}
       </div>
       {sub && <span className="hint">{sub}</span>}
@@ -58,6 +57,66 @@ export function Detail({ label, value, sub, mono, className = '', showEmpty = fa
 
 export function DetailGrid({ children }) {
   return <div className="form-grid detail-grid">{children}</div>;
+}
+
+/**
+ * The handful of figures a reader opens a document for - quantity, value,
+ * balance - in one strip above the detail card. `unit` is set in small type
+ * beside the number; `tone` ('bad' | 'warn') colours a figure past its limit.
+ */
+export function Figures({ children }) {
+  return <dl className="rv-kpis figures">{children}</dl>;
+}
+
+export function Figure({ label, value, unit, tone }) {
+  if (value === null || value === undefined || value === '') return null;
+  return (
+    <div className={`rv-kpi${tone ? ` is-${tone}` : ''}`}>
+      <dt>{label}</dt>
+      <dd>
+        {value}
+        {unit && <span className="figure-unit"> {unit}</span>}
+      </dd>
+    </div>
+  );
+}
+
+/**
+ * One detail card split into titled groups, side by side on a desk and
+ * stacked on a phone. Each child is a `DetailSection`.
+ */
+export function DetailSections({ children }) {
+  return (
+    <div className="card detail-sections" style={{ marginBottom: 16 }}>
+      {children}
+    </div>
+  );
+}
+
+export function DetailSection({ title, children }) {
+  return (
+    <section className="detail-section">
+      {title && <h3 className="detail-section-title">{title}</h3>}
+      <DetailGrid>{children}</DetailGrid>
+    </section>
+  );
+}
+
+/** A document number with its state beside it, for a PageHeader title. */
+export function DocTitle({ no, badge, badgeKind = 'info', children }) {
+  return (
+    <span className="doc-title">
+      <span className="mono">{no}</span>
+      {badge && <span className={`badge badge-${badgeKind}`}>{badge}</span>}
+      {children}
+    </span>
+  );
+}
+
+/** A small count chip for a card header: "Fabric rolls 3". */
+export function Count({ n }) {
+  if (n === null || n === undefined) return null;
+  return <span className="count-chip">{n}</span>;
 }
 
 /**
@@ -101,48 +160,6 @@ export function TraceChain({ title = 'Traceability', chain, links = [], complete
           </p>
         )}
       </div>
-    </div>
-  );
-}
-
-/** A small table with a caption, for the "what hangs off this" panels. */
-export function RelatedTable({ title, count, note, columns, rows, renderRow, emptyMessage, onRowClick }) {
-  return (
-    <div className="card" style={{ marginBottom: 16 }}>
-      <div className="card-header">
-        <span>{title}</span>
-        <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-          {note ?? (count !== undefined ? `${count} record(s)` : '')}
-        </span>
-      </div>
-      {rows.length === 0 ? (
-        <div className="card-body muted">{emptyMessage}</div>
-      ) : (
-        <TableWrap>
-          <table className="data">
-            <thead>
-              <tr>
-                {columns.map((c) => (
-                  <th key={c.key ?? c.label} className={c.num ? 'num' : ''}>
-                    {c.label}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr className="clickable"
-                  key={r.id}
-                  onClick={onRowClick ? () => onRowClick(r) : undefined}
-                  style={onRowClick ? { cursor: 'pointer' } : undefined}
-                >
-                  {renderRow(r)}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </TableWrap>
-      )}
     </div>
   );
 }

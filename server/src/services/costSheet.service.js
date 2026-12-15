@@ -29,6 +29,7 @@ import { searchFilter } from '../utils/http.js';
 import { nextNumber } from './documentNumber.service.js';
 import { costSheet as computeSheet, costLine, marginAtPrice } from '../domain/costing.js';
 import { assertNotSelfApproval } from '../domain/makerChecker.js';
+import { istDate } from '../utils/dates.js';
 
 const D = (v) => new Prisma.Decimal(v ?? 0);
 const blank = (v) => v === undefined || v === null || v === '';
@@ -48,24 +49,21 @@ const INCLUDE = {
 //  RATES - where a suggested price comes from
 // ===========================================================================
 
-const fmt = (d) => (d ? new Date(d).toISOString().slice(0, 10).split('-').reverse().join('-') : '');
+const fmt = (d) => istDate(d);
 
 /**
  * The last price the company actually agreed for this material.
  *
  * An approved PO first - that is a rate somebody paid - and an approved
  * quotation after it. Matched on category, sub-category and accessory, which
- * is what identifies a material on every document in this system - and on the
- * variety when the line names one, since an 18L horn button is not priced like
- * a 24L plastic one. Returns null rather than guessing: an unpriced line is
- * visible, a wrong one is not.
+ * is what identifies a material on every document in this system. Returns
+ * null rather than guessing: an unpriced line is visible, a wrong one is not.
  */
 export async function suggestRate(line) {
   const match = {
     item: line.itemCategory,
     subCategory: line.subCategory ?? null,
     accessoriesItem: line.accessoriesItem ?? null,
-    ...(line.accessoryType ? { accessoryType: line.accessoryType } : {}),
     deletedAt: null,
   };
   const po = await prisma.purchaseOrder.findFirst({
@@ -158,12 +156,13 @@ function project(sheet) {
 }
 
 export async function list(query) {
-  const { skip, take, orderBy, search, styleId, orderId, status } = query;
+  const { skip, take, orderBy, search, styleId, orderId, status, dateFrom, dateTo } = query;
   const where = {
     deletedAt: null,
     ...(styleId ? { styleId } : {}),
     ...(orderId ? { orderId } : {}),
     ...(status ? { status } : {}),
+    ...(dateFrom || dateTo ? { costDate: { ...(dateFrom ? { gte: new Date(dateFrom) } : {}), ...(dateTo ? { lte: new Date(dateTo) } : {}) } } : {}),
     ...searchFilter(search, SEARCH),
   };
   const [rows, total] = await Promise.all([
@@ -302,7 +301,6 @@ export async function create(input, actor) {
       itemCategory: b.itemCategory,
       subCategory: b.subCategory,
       accessoriesItem: b.accessoriesItem,
-      accessoryType: b.accessoryType,
       colorCode: b.colorCode,
       description: b.description,
       uom: b.uom,
@@ -369,7 +367,6 @@ export async function update(id, input, actor) {
         ...(l.itemCategory !== undefined ? { itemCategory: l.itemCategory } : {}),
         ...(l.subCategory !== undefined ? { subCategory: l.subCategory || null } : {}),
         ...(l.accessoriesItem !== undefined ? { accessoriesItem: l.accessoriesItem || null } : {}),
-        ...(l.accessoryType !== undefined ? { accessoryType: l.accessoryType || null } : {}),
         ...(l.description !== undefined ? { description: l.description || null } : {}),
         ...(l.uom !== undefined ? { uom: l.uom } : {}),
         ...(l.consumption !== undefined ? { consumption: D(l.consumption) } : {}),
@@ -378,23 +375,19 @@ export async function update(id, input, actor) {
           ? { rate: blank(l.rate) ? null : D(l.rate), rateSource: blank(l.rate) ? null : l.rateSource || 'manual' }
           : {}),
       };
+      // The amount goes in with the rate: amount_follows_rate refuses a row
+      // holding one without the other, even for the moment before recompute().
       if (l.id) {
         if (!byId.has(l.id)) throw ApiError.badRequest('That line is not on this sheet', { field: `lines.${i}.id` });
-        await tx.styleCostSheetLine.update({ where: { id: l.id }, data });
+        const merged = { ...byId.get(l.id), ...data };
+        await tx.styleCostSheetLine.update({ where: { id: l.id }, data: { ...data, ...costLine(merged) } });
       } else {
         if (!l.itemCategory || !l.uom || blank(l.consumption)) {
           throw ApiError.badRequest('A new line needs a category, a UOM and a consumption', { field: `lines.${i}` });
         }
+        const fresh = { itemCategory: l.itemCategory, uom: l.uom, consumption: D(l.consumption), wastagePct: D(0), rate: null, ...data };
         await tx.styleCostSheetLine.create({
-          data: {
-            costSheetId: id,
-            lineNo: nextLineNo++,
-            grossConsumption: 0,
-            itemCategory: l.itemCategory,
-            uom: l.uom,
-            consumption: D(l.consumption),
-            ...data,
-          },
+          data: { costSheetId: id, lineNo: nextLineNo++, ...fresh, ...costLine(fresh) },
         });
       }
     }
@@ -494,7 +487,6 @@ export async function revise(id, actor) {
             itemCategory: l.itemCategory,
             subCategory: l.subCategory,
             accessoriesItem: l.accessoriesItem,
-            accessoryType: l.accessoryType,
             colorCode: l.colorCode,
             description: l.description,
             uom: l.uom,

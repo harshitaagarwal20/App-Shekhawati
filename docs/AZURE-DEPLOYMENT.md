@@ -92,8 +92,9 @@ is that migration, and it is idempotent, so it is safe on a healthy database.
 
 [server/src/middleware/rateLimit.js](../server/src/middleware/rateLimit.js)
 says so at its head: an in-memory `Map`, dependency-free by design, adequate
-for one API process. It protects login and password-change against brute force
-and spraying.
+for one API process. It throttles failed token refreshes and the assistant.
+Login itself is not rate limited - that lockout was removed at the office's
+request, so the password policy is the only defence against guessing.
 
 Scale the API to *N* instances and the effective ceiling becomes *N* × the
 configured one, because each worker counts its own attempts. That is a
@@ -281,6 +282,7 @@ Create `client/public/staticwebapp.config.json` — `public/` is copied into
   "globalHeaders": {
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'",
     "Referrer-Policy": "no-referrer"
   },
   "routes": [
@@ -294,6 +296,15 @@ Create `client/public/staticwebapp.config.json` — `public/` is copied into
 > no `sourceMappingURL` comment points a browser at them. Blocking them at the
 > edge closes the remaining gap: someone who guesses the filename gets nothing,
 > and you still have the maps in the build artifact.
+
+> **Why the two frame headers.** The screens carry Approve buttons, and a page
+> that another site can load in a frame can be overlaid and clicked through
+> without the user knowing (clickjacking). `X-Frame-Options: DENY` is the older
+> header and `frame-ancestors 'none'` the current one; browsers honour one or
+> the other, so send both. The API already sets the same pair, but the API's
+> headers do not cover the pages — the Static Web App serves those, and only
+> this file sets its headers. The app never frames itself, so `'none'` is safe.
+> Check after deploying: `curl -sI https://<your-site>/ | grep -i frame`.
 
 **✓ Check before moving on**
 
@@ -686,6 +697,8 @@ az webapp config appsettings set \
 | `SCM_DO_BUILD_DURING_DEPLOYMENT` | `false` | Step 10 ships a built, installed artifact. Rebuilding on the worker is slower and can produce a Prisma client for the wrong platform. |
 | `WEBSITE_RUN_FROM_PACKAGE` | `1` | Mounts the zip read-only: faster cold start, atomic deploys, and no "fixing" production by editing a file over SSH. |
 | `APPLICATIONINSIGHTS_CONNECTION_STRING` | set in Step 14 | — |
+| `ANTHROPIC_API_KEY` | *Key Vault reference* (optional) | Turns on the "Needs attention" lines Claude writes on top of the daily summary. Store it as secret `ANTHROPIC-API-KEY`, like `JWT-SECRET`. Leave it unset and the summary goes out as before. `DAILY_SUMMARY_AI=false` switches it off without removing the key. The same key turns on **Ask** - see `docs/AI-ASSISTANT.md`. |
+| `ASSISTANT_MODEL_CACHE` | `/home/assistant-model` (with the key) | Where Ask's search model is downloaded on first use. Must be writable, and the package is mounted read-only. |
 
 Deliberately **not** set here: `PORT` (App Service supplies it) and
 `SEED_ADMIN_PASSWORD` / `SEED_DEFAULT_USER_PASSWORD` — those belong to Step 12,
@@ -952,10 +965,11 @@ npm --workspace server run db:setup     # migrate deploy + seed
 npm --workspace server run verify:seed  # every cross-reference resolves
 ```
 
-Every seeded user is created with `mustChangePassword = true`, so the API
-refuses everything except the password-change endpoint until each person sets
-their own. **These are handover credentials, not production ones** — used once,
-then replaced.
+**These are handover credentials, not production ones** — used once, then
+replaced. The system no longer forces a password change at first sign-in (the
+feature was retired), so replacing them is a step for whoever hands the
+accounts over: each person sets their own from **Change Password** on first
+use, and the admin password is changed before go-live.
 
 Seeded accounts (full list in the [README](../README.md#seed-accounts)):
 `admin`, `dinesh` (Director), `vinay` (Planning GM), `ravi` and `maharaj`
@@ -1047,7 +1061,7 @@ each routed to a **named person**, not a shared inbox nobody reads:
 
 - [ ] `GET https://<api>/api/health` returns `{"status":"ok","database":"up"}`
 - [ ] The client loads over the custom domain and shows the login screen
-- [ ] `admin` can log in and is forced to change the password
+- [ ] `admin` can log in, and the seeded admin password has been changed from **Change Password**
 - [ ] After the change, the dashboard renders — this proves auth, RBAC and the database read path in one action
 - [ ] A list screen's **Export CSV** downloads with the right filename (proves `Content-Disposition` survived CORS, which it only does because `exposedHeaders` names it)
 - [ ] `COMPANY_GSTIN` and `COMPANY_STATE_CODE` are the real ones — print one purchase order and check the tax split

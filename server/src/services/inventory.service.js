@@ -34,11 +34,12 @@
  *  client, that refusal rolls the whole caller back - the issue document and
  *  the movement fail together or succeed together.
  *
- *  ROLL NUMBERS ARE UNIQUE, AND A ROLL REMEMBERS WHERE IT CAME FROM.
+ *  ROLL NUMBERS ARE UNIQUE WITHIN A RECEIPT, AND A ROLL REMEMBERS WHERE IT CAME FROM.
  *
- *  `roll_no` is UNIQUE in the database. `assertRollNoAvailable()` turns the
- *  resulting constraint violation into a sentence a store keeper can act on,
- *  before the write rather than after it. `rollTraceability()` walks
+ *  `roll_no` is UNIQUE per GRN in the database - mills restart their roll
+ *  numbers, so the same label can arrive again on a later receipt.
+ *  `assertRollNoAvailable()` turns the constraint into a sentence a store
+ *  keeper can act on, before the write rather than after it. `rollTraceability()` walks
  *  roll -> GRN -> PO -> order and back down through every movement the roll has
  *  ever been part of.
  */
@@ -49,7 +50,7 @@ import { ApiError, ERROR_CODES } from '../utils/ApiError.js';
 import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
 import { assertValueInList } from './masterList.service.js';
 import { nextNumber } from './documentNumber.service.js';
-import { categoryOf } from '../domain/itemCategory.js';
+import { categoryOf, tryCategoryOf } from '../domain/itemCategory.js';
 import { costOf, layersForIn, planConsumption } from '../domain/fifo.js';
 import { normaliseShade } from '../domain/shade.js';
 
@@ -192,7 +193,7 @@ export const ITEM_SORTABLE = ['itemCode', 'description', 'itemCategory', 'uom', 
 export const LEDGER_SORTABLE = ['entryDate', 'documentNo', 'qty', 'createdAt'];
 export const ROLL_SORTABLE = ['rollNo', 'receivedQty', 'balanceQty', 'stage', 'createdAt'];
 
-const ITEM_SEARCH = ['itemCode', 'description', 'itemCategory', 'subCategory', 'accessoriesItem', 'accessoryType', 'colorCode', 'hsnCode'];
+const ITEM_SEARCH = ['itemCode', 'description', 'itemCategory', 'subCategory', 'accessoriesItem', 'colorCode', 'hsnCode'];
 const ROLL_SEARCH = ['rollNo', 'fabricName', 'colorCode', 'content', 'count', 'gsm', 'location', 'shade', 'dyeLot'];
 
 // ===========================================================================
@@ -200,28 +201,39 @@ const ROLL_SEARCH = ['rollNo', 'fabricName', 'colorCode', 'content', 'count', 'g
 // ===========================================================================
 
 /**
- * The eight columns that make one stock-keeping item distinct from another.
+ * The seven columns that make one stock-keeping item distinct from another.
  *
  * This is the same tuple as the `inventory_item_identity` unique constraint on
  * the table, and deliberately so: two receipts of 320 GSM Natural 10x6 cotton
  * are the same item and must accumulate on one balance, while the same fabric
- * in Night Black is a different item and must not - and neither is an 18L horn
- * button the same item as a 24L metal one, which is what `accessoryType` says.
+ * in Night Black is a different item and must not.
  *
  * Empty string rather than null throughout, because a UNIQUE index treats two
  * NULLs as distinct and would happily create the same item twice.
  */
 export function itemIdentity(source) {
+  const colorCode = source.colorCode ?? '';
   return {
     itemCategory: source.item ?? source.itemCategory ?? '',
     subCategory: source.subCategory ?? '',
     accessoriesItem: source.accessoriesItem ?? '',
-    accessoryType: source.accessoryType ?? '',
-    colorCode: source.colorCode ?? '',
+    // This value is also used to resolve stock identity. The dropdown used to
+    // contain both spellings, so receipts created two balances for one shade.
+    // Keep the canonical spelling on the inventory item even when an older
+    // PO still carries the retired spelling.
+    colorCode: canonicalInventoryColor(colorCode),
     gsm: source.gsm ?? '',
     count: source.count ?? '',
     uom: source.uom ?? '',
   };
+}
+
+/** Canonical spelling for known duplicate ColorCode dropdown values. */
+export function canonicalInventoryColor(value) {
+  const color = String(value ?? '').trim();
+  const key = color.toLocaleLowerCase().replace(/\s+/g, ' ');
+  if (key === 'mid night blue') return 'Midnight Blue';
+  return color;
 }
 
 /**
@@ -247,7 +259,6 @@ export function describeItem(source) {
       source.item ?? source.itemCategory,
       source.subCategory,
       source.accessoriesItem,
-      source.accessoryType,
       source.content,
       source.gsm,
       source.count,
@@ -256,6 +267,20 @@ export function describeItem(source) {
       .filter(Boolean)
       .join(' / ') || (source.item ?? source.itemCategory ?? 'Item')
   );
+}
+
+/**
+ * The item as the office names it: category and sub-category ("Fabric 16 oz"),
+ * or the accessory for an accessory line - without the content, GSM, count
+ * and colour the long description strings together, and without the item
+ * code. Reports that use it show colour in a column of its own beside it, so
+ * two colours of one fabric still read as two rows.
+ */
+export function itemShortName(item) {
+  if (!item) return null;
+  const detail =
+    item.subCategory || item.accessoriesItem;
+  return [item.itemCategory ?? item.item, detail].filter(Boolean).join(' ') || item.description || null;
 }
 
 /**
@@ -295,15 +320,31 @@ export async function resolveOrCreateItem(tx, source, actorId) {
   const existing = await tx.inventoryItem.findUnique({
     where: { inventory_item_identity: identity },
   });
-  if (existing) {
-    if (existing.deletedAt) {
+  // Older rows may still contain a retired spelling. Reuse the canonical
+  // item's stock identity instead of creating yet another item for that PO.
+  const legacyColorMatch = existing ?? (identity.itemCategory === 'Fabric'
+    ? (await tx.inventoryItem.findMany({
+        where: {
+          itemCategory: identity.itemCategory,
+          subCategory: identity.subCategory,
+          accessoriesItem: identity.accessoriesItem,
+          gsm: identity.gsm,
+          count: identity.count,
+          uom: identity.uom,
+          deletedAt: null,
+        },
+        orderBy: [{ itemCode: 'asc' }],
+      })).find((item) => canonicalInventoryColor(item.colorCode) === identity.colorCode)
+    : null);
+  if (legacyColorMatch) {
+    if (legacyColorMatch.deletedAt) {
       throw ApiError.conflict(
-        `Inventory item ${existing.itemCode} (${existing.description}) has been deleted. ` +
+        `Inventory item ${legacyColorMatch.itemCode} (${legacyColorMatch.description}) has been deleted. ` +
           'Restore it before receiving stock against it.',
-        { itemCode: existing.itemCode },
+        { itemCode: legacyColorMatch.itemCode },
       );
     }
-    return { item: existing, created: false };
+    return { item: legacyColorMatch, created: false };
   }
 
   const itemCode = await nextNumber('INVENTORY_ITEM', { tx });
@@ -334,6 +375,108 @@ export async function resolveOrCreateItem(tx, source, actorId) {
     },
   });
   return { item, created: true };
+}
+
+// ===========================================================================
+//  THE ITEM MASTER FOLLOWS THE BOMs
+// ===========================================================================
+
+/**
+ * Every material a style's BOM names is something the company will buy, and
+ * a purchase order may only name an item the master holds (masterItemFor). So
+ * the master is filled from the BOMs: each distinct BOM item is set up here,
+ * named the way the BOM names it.
+ *
+ * WHICH NAME. A BOM line's Description is the buyer's own wording ("Buyer
+ * branded woven label"). When every BOM line for one item uses the same
+ * wording, that is the item's name. When styles word it differently ("Long
+ * cotton handle", "Shopper handle") no one of them names the item, and the
+ * standard description is kept.
+ *
+ * RENAMING IS LIMITED. An existing item takes the BOM name only while it still
+ * carries the auto-generated description, so a name someone typed in the Item
+ * Master is never overwritten.
+ *
+ * A BOM line with no colour does not add a colourless item when the master
+ * already holds the same item in some colour. Fabric is bought per colourway,
+ * and a blank-colour twin of it would be an item nobody can receive.
+ *
+ * @param {object[]} lines  BOM lines (itemCategory, subCategory, accessoriesItem,
+ *                          colorCode, gsm, count, uom, content, hsnCode, description)
+ * @returns {{ created: object[], renamed: object[], skipped: { name: string, reason: string }[] }}
+ */
+export async function itemsFromBom(lines, actorId) {
+  const groups = new Map();
+  for (const line of lines) {
+    if (!line?.itemCategory || !line.uom) continue;
+    const identity = itemIdentity(line);
+    const key = Object.values(identity).map((v) => String(v).trim().toLowerCase()).join('|');
+    const g = groups.get(key) ?? { identity, line, names: new Set() };
+    const name = String(line.description ?? '').trim();
+    if (name) g.names.add(name);
+    groups.set(key, g);
+  }
+
+  const out = { created: [], renamed: [], skipped: [] };
+  for (const { identity, line, names } of groups.values()) {
+    const source = { ...identity, content: line.content ?? null, hsnCode: line.hsnCode ?? null };
+    const standard = describeItem(source);
+    const bomName = names.size === 1 ? [...names][0] : null;
+
+    const category = tryCategoryOf(identity.itemCategory);
+    if (!category || category === 'STATIONERY') {
+      out.skipped.push({ name: bomName ?? standard, reason: `"${identity.itemCategory}" is not a purchase category` });
+      continue;
+    }
+
+    const existing = await prisma.inventoryItem.findUnique({ where: { inventory_item_identity: identity } });
+    if (existing) {
+      if (!existing.deletedAt && bomName && existing.description !== bomName && existing.description === describeItem(existing)) {
+        out.renamed.push(await prisma.inventoryItem.update({
+          where: { id: existing.id },
+          data: { description: bomName, updatedById: actorId ?? null },
+        }));
+      }
+      continue;
+    }
+
+    if (!identity.colorCode) {
+      const coloured = await prisma.inventoryItem.findFirst({
+        where: { ...identity, colorCode: { not: '' }, deletedAt: null },
+        select: { id: true },
+      });
+      if (coloured) continue;
+    }
+
+    try {
+      const item = await prisma.$transaction(async (tx) => {
+        const { item: made } = await resolveOrCreateItem(tx, source, actorId);
+        return bomName
+          ? tx.inventoryItem.update({ where: { id: made.id }, data: { description: bomName } })
+          : made;
+      });
+      out.created.push(item);
+    } catch (err) {
+      // Two saves racing to add the same item: the other one added it.
+      if (err?.code === 'P2002') continue;
+      throw err;
+    }
+  }
+  return out;
+}
+
+/** Every BOM of every live style, oldest style first - the Item Master's "Add BOM items". */
+export async function itemsFromAllBoms(actorId) {
+  const lines = await prisma.styleBomLine.findMany({
+    where: { deletedAt: null, isActive: true, style: { deletedAt: null } },
+    orderBy: [{ style: { createdAt: 'asc' } }, { lineNo: 'asc' }],
+  });
+  const result = await itemsFromBom(lines, actorId);
+  return {
+    created: result.created.map(({ id, itemCode, description }) => ({ id, itemCode, description })),
+    renamed: result.renamed.map(({ id, itemCode, description }) => ({ id, itemCode, description })),
+    skipped: result.skipped,
+  };
 }
 
 // ===========================================================================
@@ -734,62 +877,66 @@ export async function rebuildBalances({ dryRun = false } = {}) {
 // ===========================================================================
 
 /**
- * Refuses a roll number that is already in use.
+ * Refuses a roll number already used on the same receipt.
  *
- * The UNIQUE index on roll_no is what actually guarantees this; the point of
- * checking first is the message. A store keeper who has just re-used FAB-014
- * needs to be told which GRN already owns it, not handed a constraint name.
+ * A roll number is unique WITHIN ONE RECEIPT, not across all stock. Roll
+ * numbers are the mill's labels and mills restart them, so roll "250" for one
+ * buyer and roll "250" for another are two different rolls and both must be
+ * enterable under the number printed on them. The same number twice on one GRN
+ * is a typing slip, and that is what this refuses.
+ *
+ * "One receipt" is the whole GRN document - every line of a multi-line
+ * receipt - so the scope is the GRN header, found from `grnId`. The partial
+ * unique index `fabric_rolls_live_roll_no_per_grn` backs this per GRN line; the
+ * point of checking first is the message, and the cross-line case the index
+ * cannot see.
+ *
+ * A roll with no GRN (an opening balance) has no receipt to clash within, so
+ * it is not checked.
  *
  * @param {import('@prisma/client').Prisma.TransactionClient} tx
+ * @param {string} rollNo
+ * @param {{ grnId?: string|null, excludeId?: string }} [scope]
  */
-export async function assertRollNoAvailable(tx, rollNo, { excludeId } = {}) {
-  const clash = await tx.fabricRoll.findFirst({
-    where: { rollNo, ...(excludeId ? { id: { not: excludeId } } : {}) },
-    select: {
-      id: true,
-      rollNo: true,
-      deletedAt: true,
-      writtenOffAt: true,
-      grn: { select: { grnNo: true, grnDate: true, reversedAt: true } },
-      vendor: { select: { vendorName: true } },
-    },
-  });
-  if (!clash) return;
+export async function assertRollNoAvailable(tx, rollNo, { grnId, excludeId } = {}) {
+  if (!grnId) return;
+
+  const grn = await tx.grn.findUnique({ where: { id: grnId }, select: { headerId: true } });
+  if (!grn) return;
 
   /*
    * F-04 - A ROLL WRITTEN OFF BY A REVERSAL GIVES ITS NUMBER BACK.
    *
-   * "A roll number is never reused" is the right rule and this is its one
-   * genuine exception. FAB-0123 is a label printed on a physical roll of
-   * cloth in the store. If the receipt that booked it in said 1,000 metres
-   * when the roll holds 100, the reversal writes the roll record off - but the
-   * cloth is still on the rack with the same label on it, and re-keying the
-   * receipt correctly HAS to be able to say FAB-0123 again.
+   * FAB-0123 is a label printed on a physical roll of cloth in the store. If
+   * the receipt that booked it in said 1,000 metres when the roll holds 100,
+   * the reversal writes the roll record off - but the cloth is still on the
+   * rack with the same label on it, and re-keying the receipt correctly HAS to
+   * be able to say FAB-0123 again.
    *
-   * Refusing would leave the storeman with a physical roll they cannot enter
-   * under its own number, which is a worse lie than the one the reversal
-   * corrected. So a soft-deleted roll whose receipt was reversed does not
-   * block: the number is free, and the written-off row stays in the register
-   * explaining what happened to it.
-   *
-   * Keyed on `writtenOffAt` and not on `deletedAt`, so it is exactly as narrow
-   * as it should be: a roll deleted for any other reason still holds its
-   * number. The same column conditions the partial unique index behind this
-   * check, so the application and the database agree on which numbers are
-   * free - this function turns the database's answer into a sentence, and it
-   * must not give a different one.
+   * So written-off rolls are filtered out in the query, not inspected after
+   * it: with a written-off and a live row both carrying the number, a
+   * findFirst that could land on either would sometimes wave a real clash
+   * through to the database. Keyed on `writtenOffAt` and not on `deletedAt`,
+   * so a roll deleted for any other reason still holds its number. The same
+   * column conditions the partial unique index, so the application and the
+   * database agree on which numbers are free.
    */
-  if (clash.writtenOffAt) return;
+  const clash = await tx.fabricRoll.findFirst({
+    where: {
+      rollNo,
+      writtenOffAt: null,
+      grn: { headerId: grn.headerId },
+      ...(excludeId ? { id: { not: excludeId } } : {}),
+    },
+    select: { id: true, deletedAt: true, grn: { select: { grnNo: true } } },
+  });
+  if (!clash) return;
 
-  const provenance = clash.grn
-    ? ` It was received on ${clash.grn.grnNo}` +
-      (clash.vendor ? ` from ${clash.vendor.vendorName}` : '') +
-      '.'
-    : '';
   throw new ApiError(
     409,
-    `Roll number ${rollNo} already exists.${provenance}` +
-      (clash.deletedAt ? ' That roll is deleted, but its number is never reused.' : ''),
+    `Roll number ${rollNo} is already on this receipt (${clash.grn?.grnNo}). ` +
+      'A roll number can be used only once on a receipt.' +
+      (clash.deletedAt ? ' That roll is deleted, but its number stays taken on this receipt.' : ''),
     {
       code: ERROR_CODES.DUPLICATE_ROLL_NO,
       details: { field: 'rollNo', existingRollId: clash.id },
@@ -805,7 +952,7 @@ export async function assertRollNoAvailable(tx, rollNo, { excludeId } = {}) {
  */
 export async function createRoll(tx, roll, actorId) {
   const rollNo = roll.rollNo?.trim() || (await nextNumber('FABRIC_ROLL', { tx }));
-  await assertRollNoAvailable(tx, rollNo);
+  await assertRollNoAvailable(tx, rollNo, { grnId: roll.grnId });
 
   return tx.fabricRoll.create({
     data: {
@@ -827,10 +974,14 @@ export async function createRoll(tx, roll, actorId) {
       rate: roll.rate !== undefined && roll.rate !== null ? D(roll.rate) : null,
       stage: 'RAW',
       location: roll.location ?? DEFAULT_LOCATION,
-      shade: normaliseShade(roll.shade),
+      // As the Color list spells it ("Pink", not "PINK"); compared case-blind.
+      shade: String(roll.shade ?? '').trim() || null,
       dyeLot: normaliseShade(roll.dyeLot),
       shadeMarkedAt: roll.shade || roll.dyeLot ? new Date() : null,
       shadeMarkedByName: roll.shade || roll.dyeLot ? roll.shadeMarkedByName ?? null : null,
+      // Only a GRN asks for inspection. Opening stock was on the rack before
+      // this system and is not re-inspected by being loaded into it.
+      inspectionStatus: roll.inspectionStatus ?? null,
       remarks: roll.remarks ?? null,
       createdById: actorId ?? null,
       updatedById: actorId ?? null,
@@ -847,6 +998,33 @@ export async function createRoll(tx, roll, actorId) {
  * disagree with what is already in the bundles. A roll that has only gone to
  * a dyer, or has not moved at all, may be graded and re-graded freely.
  */
+/**
+ * A roll's shade: the colour it actually is - Pink, Blue - from the Color
+ * list (L_ColorCode), spelled the way the list spells it.
+ *
+ * Matched without regard to case, because the shade check compares that way
+ * and older screens upper-cased what was typed. A value the roll already holds
+ * (`keep`) is accepted as it stands, so a roll graded before the dropdown
+ * existed ("A", "B") can still be saved. Empty is "not graded" and stays null.
+ */
+export async function shadeFromList(value, { keep = null } = {}) {
+  const wanted = normaliseShade(value);
+  if (!wanted) return null;
+  if (keep && normaliseShade(keep) === wanted) return keep;
+  const values = await prisma.masterListValue.findMany({
+    where: { isActive: true, deletedAt: null, list: { code: 'ColorCode', deletedAt: null } },
+    select: { value: true },
+  });
+  const hit = values.find((v) => normaliseShade(v.value) === wanted);
+  if (!hit) {
+    throw ApiError.badRequest(
+      `"${String(value).trim()}" is not in the Color list. Add it in List Master to use it as a shade.`,
+      { field: 'shade' },
+    );
+  }
+  return hit.value;
+}
+
 export async function markRollShade(id, { shade, dyeLot, remarks }, actor) {
   const roll = await prisma.fabricRoll.findFirst({ where: { id, deletedAt: null } });
   if (!roll) throw ApiError.notFound('Fabric roll');
@@ -863,7 +1041,7 @@ export async function markRollShade(id, { shade, dyeLot, remarks }, actor) {
     );
   }
 
-  const nextShade = shade !== undefined ? normaliseShade(shade) : roll.shade;
+  const nextShade = shade !== undefined ? await shadeFromList(shade, { keep: roll.shade }) : roll.shade;
   const nextLot = dyeLot !== undefined ? normaliseShade(dyeLot) : roll.dyeLot;
 
   return prisma.fabricRoll.update({
@@ -877,6 +1055,88 @@ export async function markRollShade(id, { shade, dyeLot, remarks }, actor) {
       updatedById: actor.userId ?? null,
     },
   });
+}
+
+/**
+ * Records the inward inspection of a roll: passed or failed, and what was
+ * measured.
+ *
+ * Deliberately moves nothing. The roll keeps its stage, its hold and its
+ * balance - a failed roll that should not be cut goes to a Fabric Scrutiny,
+ * where the Director decides. Recording it again overwrites the last result;
+ * the audit log keeps every earlier one.
+ */
+export async function inspectRoll(id, input, actor) {
+  const roll = await prisma.fabricRoll.findFirst({ where: { id, deletedAt: null } });
+  if (!roll) throw ApiError.notFound('Fabric roll');
+  return prisma.fabricRoll.update({
+    where: { id },
+    data: inspectionData(roll, input, actor),
+  });
+}
+
+/**
+ * The same result over several rolls - a GRN's worth passed in one go.
+ *
+ * One pass or fail per roll, nothing all-or-nothing: a roll that cannot take
+ * the result is reported and the rest are still recorded. Measurements are
+ * per roll, so a batch carries only the status and a remark.
+ */
+export async function inspectRollBatch({ rollIds, status, remarks }, actor) {
+  const rolls = await prisma.fabricRoll.findMany({
+    where: { id: { in: rollIds }, deletedAt: null },
+  });
+  const byId = new Map(rolls.map((r) => [r.id, r]));
+
+  const inspected = [];
+  const failed = [];
+  for (const rollId of rollIds) {
+    const roll = byId.get(rollId);
+    if (!roll) {
+      failed.push({ rollId, rollNo: null, message: 'Roll not found.' });
+      continue;
+    }
+    try {
+      await prisma.fabricRoll.update({
+        where: { id: rollId },
+        data: inspectionData(roll, { status, remarks }, actor),
+      });
+      inspected.push({ rollId, rollNo: roll.rollNo });
+    } catch (e) {
+      failed.push({ rollId, rollNo: roll.rollNo, message: e.message });
+    }
+  }
+  return { inspected, failed };
+}
+
+function inspectionData(roll, { status, inspectedQty, inspectedWidth, inspectedGsm, defectQty, remarks }, actor) {
+  const optional = (v) => (v === undefined || v === null || v === '' ? null : D(v));
+  const measured = optional(inspectedQty);
+  const defect = optional(defectQty);
+
+  // Faulty length is part of the roll, so it cannot exceed the roll - the
+  // measured length where there is one, otherwise what the bill said.
+  const ceiling = measured ?? D(roll.receivedQty);
+  if (defect && defect.greaterThan(ceiling)) {
+    throw ApiError.badRequest(
+      `Roll ${roll.rollNo} is ${ceiling.toFixed(2)} ${roll.uom}; ` +
+        `${defect.toFixed(2)} cannot be faulty.`,
+      { field: 'defectQty' },
+    );
+  }
+
+  return {
+    inspectionStatus: status,
+    inspectedQty: measured,
+    inspectedWidth: optional(inspectedWidth),
+    inspectedGsm: optional(inspectedGsm),
+    inspectionDefectQty: defect,
+    inspectionRemarks: remarks?.trim() || null,
+    inspectedAt: new Date(),
+    inspectedById: actor.userId ?? null,
+    inspectedByName: actor.fullName ?? null,
+    updatedById: actor.userId ?? null,
+  };
 }
 
 /**
@@ -904,6 +1164,7 @@ export async function rollTraceability(id) {
           grnNo: true,
           grnDate: true,
           billNo: true,
+          invoiceNo: true,
           purpose: true,
           receivingQty: true,
           inventoryRate: true,
@@ -1067,6 +1328,10 @@ function projectItem(item) {
   const reorder = D(item.reorderLevel);
   return {
     ...item,
+    // The name the BOM (or the office) gave it, else category and detail.
+    itemName: item.description && item.description !== describeItem(item)
+      ? item.description
+      : itemShortName(item),
     onHandQty: onHand.toFixed(4),
     stockValue: value.toFixed(2),
     belowReorderLevel: isBelowReorder(onHand, reorder),
@@ -1113,6 +1378,7 @@ export async function getItem(id) {
         grnNo: true,
         grnDate: true,
         billNo: true,
+        invoiceNo: true,
         receivingQty: true,
         inventoryRate: true,
         amount: true,
@@ -1148,6 +1414,72 @@ async function ledgerTotalsFor(itemId) {
 }
 
 /** Item editing is limited to the things a receipt does not decide. */
+/**
+ * Sets up a stock item before anything has been received against it - the
+ * Item Master's "New item".
+ *
+ * Built by `resolveOrCreateItem()`, the same function a GRN uses, so the code,
+ * the description, the commercial category and roll tracking are decided the
+ * one way they always are, and the first GRN for this fabric or trim finds
+ * this item instead of creating its twin. An item with the same identity
+ * already existing is refused, naming it - including a deleted one, which
+ * still holds the identity.
+ */
+/**
+ * Every identity column of a new item is a value from its own dropdown list -
+ * the same lists the purchase order offers, so an item set up here is one a PO
+ * can name. Checked by the New Item form and the item import alike.
+ */
+export async function assertItemDropdowns(input) {
+  const check = (listCode, field, required = false) =>
+    assertValueInList(listCode, input[field], { field, required });
+  await check('ItemCategory', 'itemCategory', true);
+  await check('UOM', 'uom', true);
+  await check('ColorCode', 'colorCode');
+  await check('GSM', 'gsm');
+  await check('FabricContent', 'content');
+  if (input.itemCategory === 'Fabric') await check('FabricSubCat', 'subCategory');
+  if (input.itemCategory === 'Stationery') await check('StationeryItem', 'subCategory');
+  await check('AccessoriesItem', 'accessoriesItem');
+}
+
+/** The item a set of identity columns already names, deleted ones included. */
+export function findItemByIdentity(source, db = prisma) {
+  return db.inventoryItem.findUnique({
+    where: { inventory_item_identity: itemIdentity({ ...source, item: source.itemCategory ?? source.item }) },
+    select: { id: true, itemCode: true, description: true, deletedAt: true, isActive: true },
+  });
+}
+
+export async function createItem(input, actorId) {
+  await assertItemDropdowns(input);
+  const source = { ...input, itemCategory: input.itemCategory, item: input.itemCategory };
+  const identity = itemIdentity(source);
+  const existing = await prisma.inventoryItem.findUnique({
+    where: { inventory_item_identity: identity },
+    select: { itemCode: true, description: true, deletedAt: true },
+  });
+  if (existing) {
+    throw ApiError.conflict(
+      `This item already exists as ${existing.itemCode} (${existing.description})` +
+        (existing.deletedAt ? ', which has been deleted.' : '.'),
+      { itemCode: existing.itemCode },
+    );
+  }
+
+  return prisma.$transaction(async (tx) => {
+    const { item } = await resolveOrCreateItem(tx, source, actorId);
+    return tx.inventoryItem.update({
+      where: { id: item.id },
+      data: {
+        ...(input.description ? { description: input.description } : {}),
+        ...(input.reorderLevel !== undefined ? { reorderLevel: D(input.reorderLevel) } : {}),
+        updatedById: actorId,
+      },
+    });
+  });
+}
+
 export async function updateItem(id, input, actorId) {
   const item = await prisma.inventoryItem.findFirst({ where: { id, deletedAt: null } });
   if (!item) throw ApiError.notFound('Inventory item');
@@ -1228,6 +1560,7 @@ export async function listLedger(query) {
       value: D(totals._sum.value ?? 0).toFixed(2),
     },
   };
+
 }
 
 /** Fabric rolls. */
@@ -1235,6 +1568,7 @@ export async function listRolls(query) {
   const {
     page, pageSize, skip, take, orderBy, search, includeDeleted,
     stage, location, vendorId, grnId, itemId, colorCode, inStockOnly, isHeld, shade, dyeLot,
+    inspectionStatus,
   } = query;
 
   const where = {
@@ -1248,6 +1582,7 @@ export async function listRolls(query) {
     ...(shade ? { shade: normaliseShade(shade) } : {}),
     ...(dyeLot ? { dyeLot: normaliseShade(dyeLot) } : {}),
     ...(isHeld !== undefined ? { isHeld } : {}),
+    ...(inspectionStatus ? { inspectionStatus } : {}),
     ...(inStockOnly ? { balanceQty: { gt: 0 } } : {}),
     ...searchFilter(search, ROLL_SEARCH),
   };
@@ -1353,6 +1688,20 @@ export async function stockSummary({
     },
   };
 
+  // Balance rows are retained after a location is emptied so the ledger and
+  // reconciliation can keep using the same item/location key. They are not
+  // useful stock-summary lines, though: transfers and issues otherwise leave
+  // misleading zero rows behind indefinitely. Low-stock mode uses `where`
+  // directly below so a zero balance can still be reported as below reorder.
+  const stockedWhere = {
+    ...where,
+    OR: [
+      { qty: { gt: 0 } },
+      { inProcessQty: { gt: 0 } },
+      { value: { gt: 0 } },
+    ],
+  };
+
   const ITEM_SELECT = {
     id: true,
     itemCode: true,
@@ -1370,7 +1719,7 @@ export async function stockSummary({
   };
 
   const [aggregate, lowCandidates] = await Promise.all([
-    prisma.stockBalance.aggregate({ where, _count: { _all: true }, _sum: { value: true } }),
+    prisma.stockBalance.aggregate({ where: stockedWhere, _count: { _all: true }, _sum: { value: true } }),
     prisma.stockBalance.findMany({
       where: lowCandidateWhere,
       select: { itemId: true, location: true, qty: true, item: { select: { reorderLevel: true } } },
@@ -1399,7 +1748,7 @@ export async function stockSummary({
           return { itemId, location: loc };
         }),
       }
-    : where;
+    : stockedWhere;
 
   // A filter that matched nothing must return nothing. Without this guard an
   // empty OR is dropped by Prisma and the screen would show the whole store
@@ -1473,9 +1822,45 @@ export async function itemOptions({ itemCategory, rollTrackedOnly } = {}) {
       itemCode: true,
       description: true,
       itemCategory: true,
+      // The identity columns, so a purchase order can take its item from here
+      // - see ItemMasterSelect on the client.
+      subCategory: true,
+      accessoriesItem: true,
+      colorCode: true,
+      gsm: true,
+      count: true,
+      content: true,
+      hsnCode: true,
       uom: true,
       isRollTracked: true,
       balances: { select: { location: true, qty: true } },
     },
   });
+}
+
+/**
+ * THE ITEM MASTER IS THE LIST OF WHAT CAN BE BOUGHT AND RECEIVED.
+ *
+ * The active, undeleted item a purchase order line or a GRN names, or a 400
+ * that says which item is missing and where to add it. Purchase orders check
+ * it when a line's item is set; a GRN takes its stock item from here instead
+ * of creating one on first receipt. (Opening stock, the one-time go-live load,
+ * still sets up the items it brings in.)
+ */
+export async function masterItemFor(source, { db = prisma, field = 'item' } = {}) {
+  const item = await findItemByIdentity(source, db);
+  const name = describeItem(source);
+  if (!item || item.deletedAt) {
+    throw ApiError.badRequest(
+      `${name} is not in the Item Master. Add it there first (Masters → Item Master), then choose it here.`,
+      { field },
+    );
+  }
+  if (!item.isActive) {
+    throw ApiError.badRequest(
+      `${item.itemCode} (${name}) is inactive in the Item Master. Activate it there to use it.`,
+      { field },
+    );
+  }
+  return db.inventoryItem.findUnique({ where: { id: item.id } });
 }

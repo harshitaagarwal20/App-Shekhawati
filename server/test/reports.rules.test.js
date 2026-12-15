@@ -16,49 +16,97 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
-import { REPORTS, catalogue, descriptorFor, toCsv } from '../src/services/report.service.js';
+import {
+  REPORTS,
+  cacheKeyOf,
+  catalogue,
+  clearReportCache,
+  descriptorFor,
+  run as runReport,
+  runForExport,
+  toCsv,
+} from '../src/services/report.service.js';
+import { DEFECT_STAGES, defectStagesFor, _internal as vendor } from '../src/services/reports.vendor.js';
 import { parseCsvRecords, toCsv as writeCsv } from '../src/utils/csv.js';
 
 const readRepoFile = (rel) =>
   readFileSync(fileURLToPath(new URL(rel, import.meta.url)), 'utf8');
 
-/** The fourteen reports the brief asks for, by key. */
+/** Every report in the catalogue, by key. */
 const EXPECTED = [
-  'order-status',
-  // Added with buyer order pricing: the value of the orders on hand.
-  'order-book',
-  'planning-status',
-  'pending-quotations',
-  'pending-po-approvals',
-  'po-status',
-  'pending-grns',
-  'inventory',
-  'roll-wise-stock',
-  'fabric-issued',
-  'dyeing-status',
-  'printing-status',
-  'scrutiny-status',
-  'plan-approval-status',
-  'cutting-issue-status',
+  // Removed: Order status, Order book, Pending GRNs, Inventory, Roll-wise
+  // stock, Dyeing status, Printing status, Cutting issue status, Planning
+  // status, PO status, Scrutiny status, Plan approval status, Fabric issued,
+  // Inward inspection, Sent for dyeing, External QC by agency, Stock movement
+  // statement and Consumption vs costing.
   // Planned vs actual fabric per style, from posted cutting issues.
   'cutting-efficiency',
   // Stock on hand, valued first-in first-out, layer by layer.
   'stock-valuation',
+  // Inventory analysis: stock by supplier, supplier yield.
+  'supplier-stock',
+  'supplier-yield',
+  // Stock details: stage-wise, product-wise, SKU-wise.
+  'stock-by-stage',
+  'stock-by-product',
+  'stock-by-sku',
+  // Ironing: daily output by ironer and order, and the balance waiting.
+  'ironing-daily',
+  'ironing-balance',
+  // Phase 4: External QC by order / reason and the Checker Report.
+  // The Alteration Unit reports and the finishing pipeline were removed.
+  'external-qc-by-order',
+  'external-qc-by-reason',
+  'checker-report',
+  // The inspection report by defect, the stitching units side by side, and
+  // the weekly trend.
+  'external-qc-inspection-defects',
+  'external-qc-by-unit',
+  'external-qc-weekly',
+  // Vendor performance: job workers' shrinkage and punctuality, suppliers'
+  // delivery against the PO date, and defect reasons across the QC stages.
+  'jobworker-performance',
+  'supplier-delivery',
+  'defect-reasons',
+  // Stock and cost analysis.
+  'below-reorder',
+  // The Inventory category of the Reports Center - docs/INVENTORY-REPORTS.md.
+  'inventory-summary',
+  'stock-movement',
+  'inventory-adjustments',
+  'packing-history',
+  'shipment-details',
+  'fabric-stage-wise',
+  'grn-audit-trail',
+  'dyeing-ledger',
+  'fabric-issue-register',
+  'fabric-mapping',
 ];
 
-/** Modules that do not exist in this system, and must not gain a report. */
+/** Registered, but kept off the Reports Center: each drives a screen of its own. */
+const UNLISTED_KEYS = [
+  'stock-by-stage',
+  'stock-by-product',
+  'stock-by-sku',
+  'stock-valuation',
+  'supplier-stock',
+  'supplier-yield',
+  'below-reorder',
+];
+
+/**
+ * Modules that do not exist in this system, and must not gain a report.
+ * Phase 4 delivered External QC with its checker codes, the Alteration Unit
+ * and the Rejected Register, so "checker", "alter" and "rejected" left.
+ * Phase 6 delivered Packing and Dispatch, so "packing" and "dispatch" left.
+ */
 const OUT_OF_SCOPE = [
   'stitching',
   'hourly',
   'qc-size',
   'qc-defect',
-  'checker',
-  'alter',
   'rectification',
-  'rejected',
-  'packing',
   'needle',
-  'dispatch',
   'reconciliation',
 ];
 
@@ -104,6 +152,13 @@ describe('Reports - no report exists for an out-of-scope module', () => {
       'GATE_PASS', 'GRN', 'FABRIC_ROLL', 'INVENTORY', 'STOCK_LEDGER',
       'FABRIC_ISSUE', 'DYE_ISSUE', 'DYEING_RECEIPT', 'PRINTING',
       'FABRIC_SCRUTINY', 'PLAN_APPROVAL', 'CUTTING_ISSUE', 'REPORT',
+      'IRONING',
+      // Phase 4.
+      'EXTERNAL_QC', 'ALTERATION', 'REJECTED_REGISTER',
+      // Consumption vs costing reads cost sheets.
+      'COST_SHEET',
+      // Phase 6: Packing History and Shipment Details.
+      'PACKING', 'DISPATCH',
     ]);
 
     for (const [key, report] of Object.entries(REPORTS)) {
@@ -163,10 +218,36 @@ describe('Reports - the catalogue is filtered by permission', () => {
   });
 
   test('a user sees exactly the reports their permissions cover', () => {
-    // Somebody who can only see purchase orders gets the two PO reports and
-    // nothing else.
+    // Somebody who can only see purchase orders gets the PO report and
+    // nothing else - suppliers' delivery against the PO date. (Pending PO
+    // approvals and PO status were removed: the Approvals queue lists the
+    // first, Pending GRNs and Supplier delivery cover the second.)
     const visible = catalogue((code) => code === 'PURCHASE_ORDER.VIEW').map((r) => r.key);
-    assert.deepEqual(visible.sort(), ['pending-po-approvals', 'po-status']);
+    assert.deepEqual(visible.sort(), ['supplier-delivery']);
+  });
+
+  test('the replaced inventory reports are registered but not listed', () => {
+    const all = catalogue(() => true);
+    const unlisted = all.filter((r) => r.listed === false).map((r) => r.key);
+    assert.deepEqual(unlisted.sort(), [...UNLISTED_KEYS].sort());
+  });
+
+  test('the Reports Center lists exactly the new inventory reports under Inventory', () => {
+    const listed = catalogue(() => true)
+      .filter((r) => r.category === 'INVENTORY' && r.listed)
+      .map((r) => r.key);
+    assert.deepEqual(listed.sort(), [
+      'dyeing-ledger', 'fabric-issue-register', 'fabric-mapping', 'fabric-stage-wise', 'grn-audit-trail', 'inventory-adjustments',
+      'inventory-summary', 'packing-history', 'shipment-details', 'stock-movement',
+    ]);
+  });
+
+  test('every declared tile names a figure the report totals', () => {
+    for (const r of catalogue(() => true)) {
+      for (const t of r.tiles) {
+        assert.ok(t.key && t.label, `${r.key}: a tile needs a key and a label`);
+      }
+    }
   });
 
   test('the catalogue carries the columns, so one screen can render any report', () => {
@@ -274,7 +355,9 @@ describe('Reports - the CSV agrees with the columns', () => {
  */
 describe('Reports - every date range filters a date column', () => {
   const schema = readRepoFile('../prisma/schema.prisma');
-  const source = readRepoFile('../src/services/report.service.js');
+  // The vendor reports are read too: they filter on three registers' dates.
+  const source =
+    readRepoFile('../src/services/report.service.js') + readRepoFile('../src/services/reports.vendor.js');
 
   /** Field name -> the set of column kinds the schema gives it. */
   const kindsByField = new Map();
@@ -333,5 +416,412 @@ describe('Reports - every date range filters a date column', () => {
           'its rows against the range they asked for',
       );
     }
+  });
+});
+
+/**
+ * Vendor performance - the on-time rule and the stage gating, with no
+ * database. The reports are only as fair as these two rules.
+ */
+describe('Vendor performance - what counts as on time', () => {
+  const { judge, newPunctuality, punctualityFigures } = vendor;
+  const day = (iso) => new Date(iso);
+  const NOW = day('2026-10-21');
+
+  test('done on or before the due date is on time; after it is late by whole days', () => {
+    const p = newPunctuality();
+    judge(p, day('2026-10-10'), day('2026-10-10'), NOW);
+    judge(p, day('2026-10-10'), day('2026-10-08'), NOW);
+    judge(p, day('2026-10-10'), day('2026-10-14'), NOW);
+    const f = punctualityFigures(p);
+    assert.equal(f.dueCount, 3);
+    assert.equal(f.onTimeCount, 2);
+    assert.equal(f.lateCount, 1);
+    assert.equal(f.onTimePct, '66.7%');
+    assert.equal(f.avgDaysLate, '4.0');
+  });
+
+  test('still not done after the due date counts against the rate, as overdue', () => {
+    // A lot that never comes back must not score better than one a day late.
+    const p = newPunctuality();
+    judge(p, day('2026-10-01'), null, NOW);
+    const f = punctualityFigures(p);
+    assert.equal(f.overdueCount, 1);
+    assert.equal(f.onTimePct, '0.0%');
+    assert.equal(f.worstDaysLate, 20);
+  });
+
+  test('not yet due and not yet done is left out of the rate', () => {
+    const p = newPunctuality();
+    judge(p, day('2026-11-01'), null, NOW);
+    const f = punctualityFigures(p);
+    assert.equal(f.dueCount, 0);
+    assert.equal(f.notYetDueCount, 1);
+    assert.equal(f.onTimePct, null, 'no rate rather than 0% or 100%');
+  });
+
+  test('no due date, no judgement', () => {
+    const p = newPunctuality();
+    judge(p, null, day('2026-10-01'), NOW);
+    assert.equal(punctualityFigures(p).dueCount, 0);
+  });
+});
+
+describe('Vendor performance - defect reasons show only the stages you may view', () => {
+  test('each stage names an in-scope register permission', () => {
+    for (const s of DEFECT_STAGES) assert.match(s.permission, /^[A-Z_]+\.VIEW$/, s.key);
+  });
+
+  test('a caller with no stage permission reads no stage', () => {
+    assert.deepEqual(defectStagesFor(() => false), []);
+    assert.deepEqual(defectStagesFor(undefined), [], 'no permission check handed in means nothing, not everything');
+  });
+
+  test('a QC user who sees External QC alone gets External QC alone', () => {
+    const got = defectStagesFor((c) => c === 'EXTERNAL_QC.VIEW').map((s) => s.key);
+    assert.deepEqual(got, ['EXTERNAL_QC']);
+  });
+
+  test('the stage filter narrows within what the caller may see, never beyond it', () => {
+    const all = () => true;
+    assert.deepEqual(defectStagesFor(all, 'INLINE_QC').map((s) => s.key), ['INLINE_QC']);
+    assert.deepEqual(defectStagesFor((c) => c === 'EXTERNAL_QC.VIEW', 'INLINE_QC'), []);
+  });
+
+  test('the report runs under a permission everyone with Reports holds, and gates inside', () => {
+    assert.equal(REPORTS['defect-reasons'].permission, 'REPORT.VIEW');
+    assert.ok(REPORTS['defect-reasons'].filters.includes('qcStage'));
+  });
+});
+
+// ---------------------------------------------------------------------------
+//  External QC - the style filter and the headline tiles
+// ---------------------------------------------------------------------------
+
+describe('External QC reports', () => {
+  const QC = [
+    'external-qc-by-order',
+    'external-qc-by-reason',
+    'checker-report',
+    'external-qc-inspection-defects',
+    'external-qc-by-unit',
+    'external-qc-weekly',
+  ];
+
+  test('each filters by style, and the validator accepts a style id', async () => {
+    const { reportQuery } = await import('../src/validators/report.validator.js');
+    for (const key of QC) assert.ok(REPORTS[key].filters.includes('styleId'), key);
+    const id = '6f1c2b0e-8a7d-4c1e-9b2a-3d4e5f6a7b8c';
+    assert.equal(reportQuery.parse({ styleId: id }).styleId, id);
+    assert.throws(() => reportQuery.parse({ styleId: 'ST-101' }));
+  });
+
+  test('each declares headline tiles, and the catalogue sends them', () => {
+    const offered = catalogue(() => true);
+    for (const key of QC) {
+      const tiles = offered.find((r) => r.key === key).tiles;
+      assert.ok(tiles.length >= 4, key);
+      assert.ok(tiles.every((t) => t.key && t.label), key);
+    }
+  });
+
+  test('each but the unit comparison filters by stitching unit; that one groups by it', () => {
+    for (const key of QC) {
+      assert.equal(REPORTS[key].filters.includes('firmName'), key !== 'external-qc-by-unit', key);
+    }
+  });
+
+  test('the defects report filters by severity, and the validator holds it to the three', async () => {
+    const { reportQuery } = await import('../src/validators/report.validator.js');
+    assert.ok(REPORTS['external-qc-inspection-defects'].filters.includes('severity'));
+    assert.equal(reportQuery.parse({ severity: 'CRITICAL' }).severity, 'CRITICAL');
+    assert.throws(() => reportQuery.parse({ severity: 'SEVERE' }));
+  });
+
+  test('a week runs Monday to Sunday', async () => {
+    const { weekStartOf } = await import('../src/services/reports.finishing.js');
+    const monday = (iso) => weekStartOf(new Date(`${iso}T00:00:00.000Z`)).toISOString().slice(0, 10);
+    assert.equal(monday('2026-11-16'), '2026-11-16'); // a Monday
+    assert.equal(monday('2026-11-17'), '2026-11-16');
+    assert.equal(monday('2026-11-22'), '2026-11-16'); // the Sunday after
+    assert.equal(monday('2026-11-23'), '2026-11-23');
+    assert.equal(monday('2026-01-01'), '2025-12-29'); // across a year end
+  });
+
+  test('a change in share is in percentage points, signed', async () => {
+    const { ptsText } = await import('../src/services/reports.finishing.js');
+    assert.equal(ptsText('0.95', '0.9'), '+5.0 pts');
+    assert.equal(ptsText('0.874', '0.9'), '-2.6 pts');
+    assert.equal(ptsText('0.9', '0.9'), '0.0 pts');
+    assert.equal(ptsText(null, '0.9'), '-');
+  });
+});
+
+// ---------------------------------------------------------------------------
+//  Stock details - where a holding sits
+// ---------------------------------------------------------------------------
+
+describe('Stock details - the stage of a holding', async () => {
+  const { stageOf, productOf, STAGES } = (await import('../src/services/reports.stock.js'))._internal;
+
+  test('the location decides first', () => {
+    assert.equal(stageOf('AT DYEING VENDOR', { stage: 'RAW' }), 'atDyer');
+    assert.equal(stageOf('AT PRINTING VENDOR', { stage: 'DYED' }), 'atPrinter');
+    assert.equal(stageOf('CUTTING FLOOR', { stage: 'ISSUED_TO_CUTTING', isHeld: true }), 'cutting');
+  });
+
+  test('"with job worker" is the dyer or the printer by the roll\'s own stage', () => {
+    assert.equal(stageOf('WITH JOB WORKER', { stage: 'ISSUED_FOR_DYEING' }), 'atDyer');
+    assert.equal(stageOf('WITH JOB WORKER', { stage: 'ISSUED_FOR_PRINTING' }), 'atPrinter');
+    assert.equal(stageOf('WITH JOB WORKER', { stage: 'DYED' }), 'jobWorker');
+  });
+
+  test('in the store: held before dyed or printed, and undyed otherwise', () => {
+    assert.equal(stageOf('MAIN STORE', { stage: 'DYED', isHeld: true }), 'held');
+    assert.equal(stageOf('MAIN STORE', { stage: 'SCRUTINY_HOLD' }), 'held');
+    assert.equal(stageOf('MAIN STORE', { stage: 'REJECTED' }), 'held');
+    assert.equal(stageOf('REMNANT STORE', { stage: 'DYED' }), 'dyed');
+    assert.equal(stageOf('MAIN STORE', { stage: 'PRINTED' }), 'printed');
+    assert.equal(stageOf('MAIN STORE', { stage: 'RAW' }), 'store');
+    assert.equal(stageOf(null, null), 'store');
+  });
+
+  test('an accessory, with no roll, is in the store or on the cutting floor', () => {
+    assert.equal(stageOf('MAIN STORE'), 'store');
+    assert.equal(stageOf('CUTTING FLOOR'), 'cutting');
+  });
+
+  test('the product is the item and its sub-category', () => {
+    assert.equal(productOf({ itemCategory: 'Fabric', subCategory: 'Canvas' }), 'Fabric Canvas');
+    assert.equal(productOf({ itemCategory: 'Accessories', subCategory: '', accessoriesItem: 'Zip' }), 'Accessories Zip');
+    assert.equal(productOf(null), 'Unassigned fabric');
+  });
+
+  test('every stage has a filter code the validator accepts', async () => {
+    const { reportQuery } = await import('../src/validators/report.validator.js');
+    for (const s of STAGES) {
+      assert.equal(reportQuery.parse({ stockStage: s.code }).stockStage, s.code);
+    }
+    assert.throws(() => reportQuery.parse({ stockStage: 'atDyer' }));
+  });
+});
+
+/**
+ * Below reorder level - how ledger rows become usual consumption, with no
+ * database.
+ */
+describe('Ledger rows are netted per document', async () => {
+  const { netMovements } = (await import('../src/services/reports.cost.js'))._internal;
+  const row = (documentId, documentType, direction, qty, value, itemId = 'i1', entryDate = '2026-11-02') => ({
+    itemId, documentId, documentType, direction, entryDate,
+    qtyIn: direction === 'IN' ? qty : 0,
+    qtyOut: direction === 'OUT' ? qty : 0,
+    value,
+  });
+
+  test('a transfer between locations is not a movement', () => {
+    const m = netMovements([
+      row('fi1', 'FABRIC_ISSUE', 'OUT', 100, 10000),
+      row('fi1', 'FABRIC_ISSUE', 'IN', 100, 10000),
+    ]).get('i1');
+    assert.equal(m.outQty.toFixed(2), '0.00');
+    assert.equal(m.inQty.toFixed(2), '0.00');
+    assert.equal(m.last, null);
+  });
+
+  test('a cutting receipt nets to what was used, not what left the floor', () => {
+    // 100 off the floor, 12 back to the store as remainder, 3 as a remnant roll.
+    const m = netMovements([
+      row('cpr1', 'CUT_PIECES_RECEIPT', 'OUT', 100, 10000),
+      row('cpr1', 'CUT_PIECES_RECEIPT', 'IN', 12, 1200),
+      row('cpr1', 'CUT_PIECES_RECEIPT', 'IN', 3, 300),
+    ]).get('i1');
+    assert.equal(m.outQty.toFixed(2), '85.00');
+    assert.equal(m.outValue.toFixed(2), '8500.00');
+  });
+
+  test('receipts are purchases; a reversal reduces them', () => {
+    const m = netMovements([
+      row('g1', 'GRN', 'IN', 500, 50000),
+      row('r1', 'GRN_REVERSAL', 'OUT', 50, 5000),
+    ]).get('i1');
+    assert.equal(m.purchasedQty.toFixed(2), '450.00');
+    assert.equal(m.purchasedValue.toFixed(2), '45000.00');
+    assert.equal(m.outQty.toFixed(2), '0.00');
+  });
+
+  test('quantity and value are netted separately', () => {
+    // A dyeing receipt: 5 lost to shrinkage, 2,000 of dyeing added.
+    const m = netMovements([
+      row('d1', 'DYEING_RECEIPT', 'OUT', 100, 10000),
+      row('d1', 'DYEING_RECEIPT', 'IN', 95, 12000),
+    ]).get('i1');
+    assert.equal(m.outQty.toFixed(2), '5.00');
+    assert.equal(m.inValue.toFixed(2), '2000.00');
+    assert.equal(m.outValue.toFixed(2), '0.00');
+  });
+});
+
+describe('a finished report is kept for a minute', () => {
+  const KEY = '__cache-test';
+  let runs = 0;
+  const install = () => {
+    runs = 0;
+    clearReportCache();
+    REPORTS[KEY] = {
+      title: 'Cache test',
+      permission: 'X',
+      columns: [],
+      run: async () => {
+        runs += 1;
+        return { rows: Array.from({ length: 45 }, (_, i) => ({ id: i })), totals: { runs } };
+      },
+    };
+  };
+  const remove = () => {
+    delete REPORTS[KEY];
+    clearReportCache();
+  };
+
+  test('paging and page size are the same report; filters, user and report are not', () => {
+    const a = cacheKeyOf('r', { dateFrom: '2026-01-01', status: 'X', page: 1, pageSize: 20, fresh: '1', can: () => true }, 'u1');
+    const b = cacheKeyOf('r', { status: 'X', dateFrom: '2026-01-01', page: 3, pageSize: 50 }, 'u1');
+    assert.equal(a, b);
+    assert.notEqual(a, cacheKeyOf('r', { dateFrom: '2026-02-01', status: 'X' }, 'u1'));
+    assert.notEqual(a, cacheKeyOf('r', { dateFrom: '2026-01-01', status: 'X' }, 'u2'));
+    assert.notEqual(a, cacheKeyOf('other', { dateFrom: '2026-01-01', status: 'X' }, 'u1'));
+  });
+
+  test('page 2 and the export reuse the run; fresh, a new filter or no user run again', async () => {
+    install();
+    try {
+      const caller = { userId: 'u1' };
+      const first = await runReport(KEY, { page: 1, pageSize: 20 }, { ...caller, fresh: true });
+      assert.equal(first.cached, false);
+      const second = await runReport(KEY, { page: 2, pageSize: 20 }, caller);
+      assert.equal(second.cached, true);
+      assert.equal(second.rows[0].id, 20);
+      assert.equal(second.rowCount, 45);
+      await runForExport(KEY, {}, caller);
+      assert.equal(runs, 1);
+
+      await runReport(KEY, { page: 1 }, { ...caller, fresh: true });
+      assert.equal(runs, 2);
+      await runReport(KEY, { page: 1, status: 'OPEN' }, caller);
+      assert.equal(runs, 3);
+      await runReport(KEY, { page: 1 }, { userId: 'u2' });
+      assert.equal(runs, 4);
+      await runReport(KEY, { page: 1 }, {});
+      await runReport(KEY, { page: 1 }, {});
+      assert.equal(runs, 6);
+    } finally {
+      remove();
+    }
+  });
+
+  test('a failed run is not kept', async () => {
+    install();
+    let fail = true;
+    REPORTS[KEY].run = async () => {
+      runs += 1;
+      if (fail) throw new Error('boom');
+      return { rows: [], totals: {} };
+    };
+    try {
+      await assert.rejects(runReport(KEY, {}, { userId: 'u1' }), /boom/);
+      fail = false;
+      const ok = await runReport(KEY, {}, { userId: 'u1' });
+      assert.equal(ok.cached, false);
+      assert.equal(runs, 2);
+    } finally {
+      remove();
+    }
+  });
+
+  test('the heavy reports open on the last 30 days', () => {
+    const days = Object.fromEntries(catalogue(() => true).map((r) => [r.key, r.defaultDays]));
+    for (const k of ['fabric-stage-wise', 'grn-audit-trail', 'fabric-mapping', 'supplier-yield']) {
+      assert.equal(days[k], 30, k);
+    }
+    assert.equal(days['fabric-issue-register'], null);
+  });
+});
+
+describe('fabric issue register - pieces cut, by fabric issue', async () => {
+  const { _internal } = await import('../src/services/reports.fabricIssue.js');
+  const { allocatePieces } = _internal;
+  const s = (m, id) => m.get(id)?.toFixed(2);
+
+  test('a multi-roll receipt with no per-roll count is shared by fabric on the floor', () => {
+    const m = allocatePieces([
+      {
+        pcsReceived: 1750, pcsRejected: 50, pcsCut: null, fabricIssueId: 'a', issuedQty: 300,
+        extraRolls: [{ fabricIssueId: 'b', issuedQty: 600, pcsCut: null }],
+      },
+    ]);
+    assert.equal(s(m, 'a'), '600.00');
+    assert.equal(s(m, 'b'), '1200.00');
+  });
+
+  test('per-roll counts win when every roll has one', () => {
+    const m = allocatePieces([
+      {
+        pcsReceived: 999, pcsRejected: 0, pcsCut: 700, fabricIssueId: 'a', issuedQty: 300,
+        extraRolls: [{ fabricIssueId: 'b', issuedQty: 600, pcsCut: 1100 }],
+      },
+    ]);
+    assert.equal(s(m, 'a'), '700.00');
+    assert.equal(s(m, 'b'), '1100.00');
+  });
+
+  test('a roll with no fabric figure falls back to what was issued on it', () => {
+    const m = allocatePieces(
+      [{ pcsReceived: 300, pcsRejected: 0, fabricIssueId: 'a', issuedQty: 0, extraRolls: [{ fabricIssueId: 'b', issuedQty: 0 }] }],
+      new Map(),
+      new Map([['a', 100], ['b', 200]]),
+    );
+    assert.equal(s(m, 'a'), '100.00');
+    assert.equal(s(m, 'b'), '200.00');
+  });
+
+  test('a receipt naming only its cutting challan is shared over the issues against it', () => {
+    const m = allocatePieces(
+      [{ pcsReceived: 1000, pcsRejected: 0, fabricIssueId: null, cuttingChallanId: 'cc', extraRolls: [] }],
+      new Map([['cc', [{ id: 'a', qty: 250 }, { id: 'b', qty: 750 }]]]),
+    );
+    assert.equal(s(m, 'a'), '250.00');
+    assert.equal(s(m, 'b'), '750.00');
+  });
+
+  test('a pieces-only receipt (cut before go-live) is shared over its order and style', () => {
+    const m = allocatePieces(
+      [{ pcsReceived: 900, pcsRejected: 100, fabricIssueId: null, cuttingChallanId: null, orderId: 'o', styleId: 's', extraRolls: [] }],
+      new Map(),
+      new Map(),
+      new Map([['o|s', [{ id: 'a', qty: 400 }, { id: 'b', qty: 600 }]]]),
+    );
+    assert.equal(s(m, 'a'), '400.00');
+    assert.equal(s(m, 'b'), '600.00');
+  });
+
+  test('the cutting challan wins over the order and style', () => {
+    const m = allocatePieces(
+      [{ pcsReceived: 100, pcsRejected: 0, fabricIssueId: null, cuttingChallanId: 'cc', orderId: 'o', styleId: 's', extraRolls: [] }],
+      new Map([['cc', [{ id: 'a', qty: 1 }]]]),
+      new Map(),
+      new Map([['o|s', [{ id: 'a', qty: 1 }, { id: 'b', qty: 1 }]]]),
+    );
+    assert.equal(s(m, 'a'), '100.00');
+    assert.equal(m.has('b'), false);
+  });
+
+  test('receipts add up; one naming nothing is left out', () => {
+    const m = allocatePieces([
+      { pcsReceived: 100, pcsRejected: 0, fabricIssueId: 'a', issuedQty: 50, extraRolls: [] },
+      { pcsReceived: 40, pcsRejected: 10, fabricIssueId: 'a', issuedQty: 20, extraRolls: [] },
+      { pcsReceived: 500, pcsRejected: 0, fabricIssueId: null, cuttingChallanId: null, extraRolls: [] },
+    ]);
+    assert.equal(s(m, 'a'), '150.00');
+    assert.equal(m.size, 1);
   });
 });

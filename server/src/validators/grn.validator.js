@@ -50,7 +50,7 @@ export const grnListQuery = listQuery.extend({
  * own length. The service refuses a list whose quantities do not add up to the
  * receiving quantity: stock that no roll accounts for is stock nobody can find.
  */
-const rollLine = z.object({
+export const rollLine = z.object({
   /// Left blank, the server issues FAB-nnn from the roll sequence.
   rollNo: optionalText(40),
   qty: decimal('Roll quantity', { min: 0, allowZero: false }),
@@ -75,13 +75,17 @@ export const createGrnSchema = z.object({
   billNo: requiredText(60, 'Bill number')
     .transform((v) => v.toUpperCase().trim())
     .refine((v) => /^[A-Z0-9\-/.]+$/.test(v), 'Bill number can only contain letters, numbers, and -/.'),
+  /// The vendor's tax invoice number, when it differs from the bill no.
+  invoiceNo: optionalText(60)
+    .transform((v) => (v ? v.toUpperCase().trim() : v))
+    .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
   /// Excel: "Date" (Auto) - defaults to today.
   /// Cannot be a future date
   grnDate: isoDate
     .optional()
     .refine((date) => !date || new Date(date) <= new Date(), 'GRN date cannot be in the future'),
   /// Excel: "purpose" (Dropdown -> L_GRNPurpose)
-  purpose: grnPurpose,
+  purpose: grnPurpose.optional(),
   /// Excel: "Receiving Qty" (Manual)
   /// Must be > 0, reasonable upper limit
   receivingQty: decimal('Receiving quantity', { min: 0, allowZero: false })
@@ -126,7 +130,7 @@ export const createGrnSchema = z.object({
  * line is what a single GRN always was.
  */
 const grnLine = createGrnSchema
-  .omit({ grnNo: true, billNo: true, grnDate: true, location: true, gatePassId: true })
+  .omit({ grnNo: true, billNo: true, invoiceNo: true, grnDate: true, location: true, gatePassId: true })
   .extend({ purpose: grnPurpose.optional() });
 
 export const createGrnDocumentSchema = z
@@ -136,6 +140,10 @@ export const createGrnDocumentSchema = z
       .transform((v) => v.toUpperCase().trim())
       .refine((v) => /^[A-Z0-9\-/.]+$/.test(v), 'Bill number can only contain letters, numbers, and -/.'),
     billDate: isoDate.nullish(),
+    /// The vendor's tax invoice number, when it differs from the bill no.
+    invoiceNo: optionalText(60)
+      .transform((v) => (v ? v.toUpperCase().trim() : v))
+      .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
     grnDate: isoDate
       .optional()
       .refine((date) => !date || new Date(date) <= new Date(), 'GRN date cannot be in the future'),
@@ -147,10 +155,6 @@ export const createGrnDocumentSchema = z
     acknowledgeToleranceBreach: z.boolean().optional(),
     headerRemarks: optionalText(2000),
     lines: z.array(grnLine).min(1, 'Add at least one line').max(50),
-  })
-  .refine((d) => d.purpose || d.lines.every((l) => l.purpose), {
-    message: 'Give the purpose on the receipt or on every line',
-    path: ['purpose'],
   });
 
 /**
@@ -162,6 +166,9 @@ export const createGrnDocumentSchema = z
  */
 export const updateGrnSchema = z.object({
   billNo: z.string().trim().min(1).max(60).optional(),
+  invoiceNo: optionalText(60)
+    .transform((v) => (v ? v.toUpperCase().trim() : v))
+    .refine((v) => !v || /^[A-Z0-9\-/.]+$/.test(v), 'Invoice number can only contain letters, numbers, and -/.'),
   grnDate: isoDate.optional(),
   purpose: grnPurpose.optional(),
   hsnCode: optionalText(20),
@@ -212,6 +219,27 @@ export const itemListQuery = listQuery.extend({
  * table, and every receipt and every ledger row already points at them. An item
  * that needs different ones is a different item.
  */
+/**
+ * A stock item set up ahead of its first receipt - the Item Master.
+ *
+ * The identity columns are the same ones a purchase order carries, so the GRN
+ * against that PO finds this item rather than creating a second one. Empty
+ * means "not applicable" (an accessory has no GSM), never "unknown".
+ */
+export const createItemSchema = z.object({
+  itemCategory: requiredText(60, 'Item category'),
+  subCategory: optionalText(60),
+  accessoriesItem: optionalText(80),
+  colorCode: optionalText(60),
+  gsm: optionalText(20),
+  count: optionalText(20),
+  content: optionalText(80),
+  uom: requiredText(20, 'UOM'),
+  description: optionalText(200),
+  hsnCode: optionalText(20),
+  reorderLevel: decimal('Reorder level', { min: 0 }).optional(),
+});
+
 export const updateItemSchema = z.object({
   description: z.string().trim().min(1).max(200).optional(),
   reorderLevel: decimal('Reorder level', { min: 0 }).optional(),
@@ -269,6 +297,28 @@ export const rollListQuery = listQuery.extend({
     .enum(['true', 'false'])
     .optional()
     .transform((v) => (v === undefined ? undefined : v === 'true')),
+  inspectionStatus: z.enum(['PENDING', 'PASSED', 'FAILED']).optional(),
+});
+
+/**
+ * Inward inspection of one roll. Only the result is required; each
+ * measurement is optional, because an inspector who did not measure has
+ * nothing to put there.
+ */
+export const inspectRollSchema = z.object({
+  status: z.enum(['PASSED', 'FAILED']),
+  inspectedQty: decimal('Measured length', { allowZero: false }).nullable().optional(),
+  inspectedWidth: decimal('Measured width', { allowZero: false }).nullable().optional(),
+  inspectedGsm: decimal('Measured GSM', { allowZero: false }).nullable().optional(),
+  defectQty: decimal('Faulty length').nullable().optional(),
+  remarks: optionalText(1000),
+});
+
+/** One result over several rolls - no measurements, which are per roll. */
+export const inspectRollBatchSchema = z.object({
+  rollIds: z.array(uuid).min(1).max(200),
+  status: z.enum(['PASSED', 'FAILED']),
+  remarks: optionalText(1000),
 });
 
 /**
@@ -354,7 +404,6 @@ const openingStockRow = z.object({
    */
   accessoriesItem: z.string().trim().max(80).optional(),
   /// Free text, exactly as on a PO line - "4-hole horn, 18L" for a Button.
-  accessoryType: z.string().trim().max(120).optional(),
 
   itemCategory: z.string().trim().max(60).optional(),
   gsm: z.string().trim().max(20).optional(),

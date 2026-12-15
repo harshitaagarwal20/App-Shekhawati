@@ -87,6 +87,8 @@ export const fabricIssueListQuery = listQuery.extend({
   employeeId: uuid.optional(),
   dateFrom: isoDate.optional(),
   dateTo: isoDate.optional(),
+  /// The rolls posted together under one batch number (FIB-0001).
+  batchNo: z.string().trim().max(40).optional(),
 });
 
 export const createFabricIssueSchema = z.object({
@@ -109,6 +111,8 @@ export const createFabricIssueSchema = z.object({
   /// Excel: "Name" - the person issuing, from Employee Master where possible.
   issuedByEmployeeId: uuid.nullish(),
   issuedByName: optionalText(120),
+  /// Who the fabric is handed to - the cutting contractor, for a cutting issue.
+  issuedToName: optionalText(120),
 
   /// Excel: "Fabric Qty Issued" (Manual). The one number the storeman types.
   fabricQtyIssued: decimal('Issue quantity', { min: 0, allowZero: false }),
@@ -137,9 +141,33 @@ export const createFabricIssueSchema = z.object({
    * refused - and it is stored on the issue. See domain/shade.js.
    */
   shadeMixReason: optionalText(1000),
+  /// When the fabric is wanted back / the work done. Optional.
+  deliveryDate: isoDate.nullish(),
   /// Excel: "Remarks" (Text)
   remarks: optionalText(2000),
 });
+
+/**
+ * Several rolls issued in one go.
+ *
+ * Everything but the roll and its quantity is shared - one order, one purpose,
+ * one challan line or job worker, one issuer. Each roll still becomes its own
+ * issue; see `createBatch()`. The roll's attributes are always copied from the
+ * roll, so the per-issue overrides are not offered here.
+ */
+export const createFabricIssueBatchSchema = createFabricIssueSchema
+  .omit({ issueNo: true, rollId: true, fabricQtyIssued: true, fabricName: true, colorCode: true, uom: true })
+  .extend({
+    rolls: z
+      .array(
+        z.object({
+          rollId: uuid,
+          fabricQtyIssued: decimal('Issue quantity', { min: 0, allowZero: false }),
+        }),
+      )
+      .min(2, 'A batch is two rolls or more - issue a single roll on its own.')
+      .max(30, 'At most 30 rolls in one batch.'),
+  });
 
 /**
  * Editing an issue.
@@ -150,8 +178,11 @@ export const createFabricIssueSchema = z.object({
  */
 export const updateFabricIssueSchema = z.object({
   issueDate: isoDate.optional(),
+  deliveryDate: isoDate.nullish(),
   fabricName: optionalText(120),
   colorCode: optionalText(60),
+  /// Fills in the receiver on an issue posted before it was asked.
+  issuedToName: optionalText(120),
   // `status` moves through POST /fabric-issues/:id/status, checked against
   // the fulfilment transition table.
   remarks: optionalText(2000),
@@ -172,6 +203,9 @@ export const previewFabricIssueSchema = z.object({
   /// When given, the preview also says whether this roll matches the shade
   /// and dye lot the line was started on.
   cuttingChallanLineId: uuid.nullish(),
+  /// In a batch, the rolls posting ahead of this one, in order - they count as
+  /// already on the line for the shade check.
+  batchRollIds: z.array(uuid).max(30).optional(),
 });
 
 /** The roll picker: one call, everything a phone needs to render a list. */
@@ -266,6 +300,8 @@ const jobWorkBody = z.object({
   fabricIssueId: uuid.nullish(),
   orderId: uuid.nullish(),
   styleId: uuid.nullish(),
+  /// When the job worker is to send the fabric back. Optional.
+  deliveryDate: isoDate.nullish(),
   remark: optionalText(2000),
 });
 
@@ -516,7 +552,7 @@ export const createPlanApprovalSchema = z.object({
   /// from the order, which names exactly one style.
   styleId: uuid.nullish(),
   /// Excel: "Container No" (Auto -> L_ContainerNo)
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No'),
   /// C7 - the three plans, presented together for one signature.
   plans: z.array(planApprovalLineSchema).max(3).optional(),
   /// Excel: "Prepared By", e.g. "Vinay ji (GM)"
@@ -530,7 +566,7 @@ export const createPlanApprovalSchema = z.object({
 export const updatePlanApprovalSchema = z.object({
   submittedDate: isoDate.optional(),
   styleId: uuid.nullish(),
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No').optional(),
   preparedBy: z.string().trim().min(1).max(120).optional(),
   submittedTo: z.string().trim().min(1).max(120).optional(),
   planningId: uuid.nullish(),
@@ -579,7 +615,7 @@ export const rectifyPlanApprovalSchema = z.object({
   approvalNo: optionalText(40),
   submittedDate: isoDate.optional(),
   styleId: uuid.nullish(),
-  containerNo: optionalText(40),
+  containerNo: requiredText(40, 'Container No'),
   /**
    * C7 - the three plans on the successor version.
    *
@@ -642,9 +678,25 @@ const cuttingIssueBody = z.object({
   /// Excel: "Cutting Pcs Issued" (Manual).
   cuttingPcsIssued: decimal('Good pieces issued to stitching', { min: 0 }),
   cuttingPcsDamaged: decimal('Cut pieces damaged', { min: 0 }).optional(),
-  /// Excel: "Handle issued" (Manual). DERIVED from the style's panel list
-  /// (pieces x handles per bag) when the style has one; typed only when not.
+  /// Excel: "Handle issued" (Manual). Always typed.
   handleIssued: decimal('Handle issued', { min: 0 }).optional(),
+
+  /**
+   * Thread, labels and other trims sent to the unit with the cut pieces -
+   * e.g. "Thread · 3 Ply 1000 Mtr · 4 Box", "Label · Organic cotton · 1150 Pcs".
+   * Printed on the challan. Information only: it does not move stock.
+   */
+  accessories: z
+    .array(
+      z.object({
+        item: requiredText(60, 'Accessory item'),
+        description: optionalText(200),
+        qty: decimal('Accessory qty', { min: 0, allowZero: false }),
+        uom: requiredText(20, 'Accessory UOM'),
+      }),
+    )
+    .max(30, 'At most 30 accessory lines')
+    .optional(),
 
   /**
    * C6 - THE FABRIC EQUATION.
@@ -677,6 +729,9 @@ const cuttingIssueBody = z.object({
   planningId: uuid.nullish(),
   planApprovalId: uuid.nullish(),
   fabricIssueId: uuid.nullish(),
+  /// Every fabric issue the pieces were cut from, when there are several.
+  /// Takes the place of `fabricIssueId`; the first becomes it.
+  fabricIssueIds: z.array(uuid).max(50).optional(),
   /// An approved excess authorisation, where the challan cuts more than the
   /// plan permits. Checks 8 and 9.
   excessApprovalId: uuid.nullish(),
@@ -710,6 +765,7 @@ export const previewCuttingIssueSchema = z.object({
   planningId: uuid.nullish(),
   planApprovalId: uuid.nullish(),
   fabricIssueId: uuid.nullish(),
+  fabricIssueIds: z.array(uuid).max(50).optional(),
   excessApprovalId: uuid.nullish(),
   containerNo: optionalText(40),
   firmName: optionalText(120),

@@ -41,6 +41,23 @@ const listValues = (code) => {
   return l ? new Set(l.values) : null;
 };
 
+// A dropdown must not offer two labels that differ only by case or stray
+// whitespace. ColorCode also has one known semantic alias retired in the
+// migration below; keep seed data from bringing it back.
+for (const list of masterLists) {
+  const seen = new Map();
+  for (const entry of list.values) {
+    const value = typeof entry === 'string' ? entry : entry.value;
+    let key = String(value).normalize('NFKC').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+    if (list.code === 'ColorCode' && key === 'mid night blue') key = 'midnight blue';
+    if (seen.has(key)) {
+      fail(`master list ${list.code}: values "${seen.get(key)}" and "${value}" are duplicates after normalizing case/spacing`);
+    } else {
+      seen.set(key, value);
+    }
+  }
+}
+
 const buyerNames = set(buyers, 'buyerName');
 const vendorNames = set(vendors, 'vendorName');
 const employeeNames = set(employees, 'empName');
@@ -356,12 +373,11 @@ for (const r of roles) {
 }
 
 // --- 6. out-of-scope guard --------------------------------------------------
-const OUT_OF_SCOPE = [
-  'stitching_record', 'hourly_monitoring', 'qc_size', 'qc_defect',
-  'internal_quality', 'checker_report', 'finished_checker', 'external_secondary',
-  'alter_report', 'spot_rectification', 'rejected', 'packing', 'needle_checking',
-  'dispatch', 'reconciliation',
-];
+// Stitching Record and Hourly Monitoring left this list in Production Phase 2;
+// External QC, the Alteration Unit and the Rejected Register in Phase 4;
+// QC Size and QC Defects (as Inline QC) in Phase 3; the final QC sheets, Spot
+// Rectification-Scrap and the Reconciliation Report in Phase 5.
+const OUT_OF_SCOPE = ['packing', 'needle_checking', 'dispatch'];
 
 // --- report ----------------------------------------------------------------
 const counts = {

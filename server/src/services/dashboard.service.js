@@ -45,9 +45,8 @@
  */
 
 import prisma, { notDeleted } from '../config/prisma.js';
-import { REGISTRY, pendingSummary } from './approvalEngine.js';
+import { QUEUED_TYPES, pendingSummary } from './approvalEngine.js';
 import { isBelowReorder } from './inventory.service.js';
-import { AUDITED, labelFor, routeFor } from '../config/auditedTables.js';
 import { D, ageDays } from '../utils/figures.js';
 
 /** The soft-delete filter every count below shares. */
@@ -55,21 +54,6 @@ const LIVE = notDeleted;
 
 /** Asia/Kolkata is UTC+05:30, and this application only ever runs in it. */
 const IST_OFFSET_MIN = 330;
-
-/**
- * Midnight, `offsetDays` ago, in the display timezone - as a UTC instant.
- *
- * "Received this week" has to mean working days in Jaipur, not in UTC.
- * Otherwise a receipt booked at 3pm local falls out of the window for anybody
- * reading the screen after 5:30am the following morning, which is most of the
- * factory.
- */
-function startOfLocalDay(offsetDays = 0) {
-  const ist = new Date(Date.now() + IST_OFFSET_MIN * 60000);
-  ist.setUTCHours(0, 0, 0, 0);
-  ist.setUTCDate(ist.getUTCDate() - offsetDays);
-  return new Date(ist.getTime() - IST_OFFSET_MIN * 60000);
-}
 
 // ===========================================================================
 //  THE SHARED-FIGURE CACHE
@@ -345,9 +329,9 @@ async function buildApprovals(visible, decidable, queueTo) {
     /**
      * Where "open the queue" goes, or `null` when it goes nowhere for them.
      *
-     * The approval queue screen is guarded by REPORT.VIEW, which is not the
+     * The approval queue screen is guarded by APPROVAL_QUEUE.VIEW, which is not the
      * `<TYPE>.VIEW` that puts a group in this section. A role holding
-     * GATE_PASS.VIEW and no REPORT.VIEW would otherwise be shown a link that
+     * GATE_PASS.VIEW and no APPROVAL_QUEUE.VIEW would otherwise be shown a link that
      * lands on Forbidden, so the server decides it here rather than leaving
      * the screen to guess.
      */
@@ -375,7 +359,8 @@ export const STAGES = [
     permission: 'BUYER_ORDER.VIEW',
     to: '/orders',
     model: 'buyerOrder',
-    open: { status: { in: ['PENDING', 'IN_PROGRESS'] } },
+    // Part of a Partially Shipped order has still to go.
+    open: { status: { in: ['PENDING', 'IN_PROGRESS', 'PARTIALLY_SHIPPED'] } },
     dateField: 'orderDate',
   },
   {
@@ -491,37 +476,89 @@ export const STAGES = [
   },
 ];
 
-async function buildPipeline(allowedKeys) {
+// ===========================================================================
+//  TREND  -  the last six months, month by month
+// ===========================================================================
+
+/**
+ * Documents booked per month at four points of the pipeline: the order coming
+ * in, the material being bought, the material arriving, and the cloth going to
+ * stitching. Read together they show whether the factory is keeping pace with
+ * its orders - which no count of what is open today can say.
+ *
+ * Each series is a pipeline stage and is gated by that stage's permission, so
+ * a storeman sees receipts and nothing about orders.
+ *
+ * Months are calendar months in the display timezone, oldest first, and every
+ * month is present - a month with nothing booked is a 0, not a gap the chart
+ * would draw straight across.
+ */
+export const TREND_STAGES = ['orders', 'purchaseOrders', 'grns', 'cuttingIssues'];
+const TREND_MONTHS = 6;
+
+/** "2026-10" for an instant, in the display timezone. */
+function monthKey(date) {
+  const ist = new Date(new Date(date).getTime() + IST_OFFSET_MIN * 60000);
+  return `${ist.getUTCFullYear()}-${String(ist.getUTCMonth() + 1).padStart(2, '0')}`;
+}
+
+/** The last TREND_MONTHS months, oldest first, with the instant each starts. */
+function trendMonths() {
+  const now = new Date(Date.now() + IST_OFFSET_MIN * 60000);
+  const months = [];
+  for (let i = TREND_MONTHS - 1; i >= 0; i -= 1) {
+    const first = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+    months.push({
+      key: `${first.getUTCFullYear()}-${String(first.getUTCMonth() + 1).padStart(2, '0')}`,
+      label: first.toLocaleString('en-IN', { month: 'short', timeZone: 'UTC' }),
+      start: new Date(first.getTime() - IST_OFFSET_MIN * 60000),
+    });
+  }
+  return months;
+}
+
+async function buildTrend(allowedKeys) {
   if (allowedKeys.length === 0) return null;
 
-  const weekAgo = startOfLocalDay(6);
-  const allowed = STAGES.filter((s) => allowedKeys.includes(s.key));
+  const months = trendMonths();
+  const since = months[0].start;
+  const stages = STAGES.filter((s) => allowedKeys.includes(s.key));
 
-  return Promise.all(
-    allowed.map(async (stage) => {
-      /**
-       * Two counts, not three.
-       *
-       * There was a third - an unfiltered `count()` per stage for a `total`
-       * the screen never read. Eleven extra full-table counts per dashboard
-       * load, on the screen every user opens first, discarded before the
-       * response was even serialised.
-       */
-      const [open, recent] = await Promise.all([
-        stage.open === null
-          ? Promise.resolve(null)
-          : memo(`stage:${stage.key}:open`, () =>
-              prisma[stage.model].count({ where: { ...LIVE, ...stage.open } }),
-            ),
-        memo(`stage:${stage.key}:recent`, () =>
-          prisma[stage.model].count({
-            where: { ...LIVE, [stage.dateField]: { gte: weekAgo } },
-          }),
-        ),
-      ]);
-      return { key: stage.key, label: stage.label, to: stage.to, open, recent };
+  const series = await Promise.all(
+    stages.map(async (stage) => {
+      // Only the date column crosses the wire; six months of one register is
+      // a few thousand dates at most.
+      const rows = await memo(`trend:${stage.key}:${months[0].key}`, () =>
+        prisma[stage.model].findMany({
+          where: { ...LIVE, [stage.dateField]: { gte: since } },
+          select: { [stage.dateField]: true },
+        }),
+      );
+      const byMonth = new Map(months.map((m) => [m.key, 0]));
+      for (const row of rows) {
+        const k = monthKey(row[stage.dateField]);
+        if (byMonth.has(k)) byMonth.set(k, byMonth.get(k) + 1);
+      }
+      const counts = months.map((m) => byMonth.get(m.key));
+      return {
+        key: stage.key,
+        label: stage.label,
+        to: stage.to,
+        counts,
+        /** Over the whole window, so the legend can say it without adding up. */
+        total: counts.reduce((a, b) => a + b, 0),
+        /** The busiest month's count, so the screen can scale without a max(). */
+        peak: Math.max(...counts),
+      };
     }),
   );
+
+  return {
+    months: months.map(({ key, label }) => ({ key, label })),
+    series,
+    /** One scale for every series - the chart has one y-axis. */
+    peak: Math.max(0, ...series.map((s) => s.peak)),
+  };
 }
 
 // ===========================================================================
@@ -538,11 +575,14 @@ async function buildPipeline(allowedKeys) {
  * the comparison would quietly become a second one.
  */
 async function buildStock() {
+  // FABRIC ONLY. The dashboard's stock cards are about cloth: accessories,
+  // packaging and stationery are not counted in the value or the shortfalls.
+  const fabric = { deletedAt: null, category: 'FABRIC' };
   const [totals, candidates, rollsOnHand, heldRolls] = await Promise.all([
     // Value is a database aggregate - no row bodies cross the wire to be added
     // up in Node.
     prisma.stockBalance.aggregate({
-      where: { item: { deletedAt: null } },
+      where: { item: fabric },
       _sum: { value: true },
     }),
     // Only rows that could possibly be below a level. An item with no reorder
@@ -550,7 +590,7 @@ async function buildStock() {
     // isBelowReorder() - so reading the rest to reject them is wasted work,
     // and in practice most items have never had one set.
     prisma.stockBalance.findMany({
-      where: { item: { deletedAt: null, reorderLevel: { gt: 0 } } },
+      where: { item: { ...fabric, reorderLevel: { gt: 0 } } },
       select: {
         qty: true,
         item: {
@@ -612,46 +652,6 @@ async function buildStock() {
     /** The worst five, so the panel can name them rather than only count them. */
     lowest: low.slice(0, 5),
   };
-}
-
-// ===========================================================================
-//  ACTIVITY
-// ===========================================================================
-
-/**
- * The last few things anybody changed, each with a link to the record.
- *
- * Behind AUDIT.VIEW rather than shown to everyone, for the same reason the
- * Audit screen is: the trail carries the before-and-after of every rate, price
- * and approval in the system, and seeing it is a broader grant than being
- * allowed to use the screens it describes.
- */
-async function buildActivity() {
-  const rows = await prisma.auditLog.findMany({
-    where: { tableName: { in: Object.keys(AUDITED) } },
-    orderBy: { createdAt: 'desc' },
-    take: 8,
-    select: {
-      id: true,
-      tableName: true,
-      recordId: true,
-      action: true,
-      userName: true,
-      createdAt: true,
-    },
-  });
-
-  // `labelFor` and `routeFor` rather than reaching into AUDITED and repeating
-  // what they do - which is what audit.service.js calls, and the third copy of
-  // the null-route handling is one too many.
-  return rows.map((r) => ({
-    id: r.id,
-    action: r.action,
-    label: labelFor(r.tableName),
-    to: routeFor(r.tableName, r.recordId),
-    userName: r.userName ?? 'System',
-    at: r.createdAt,
-  }));
 }
 
 // ===========================================================================
@@ -722,18 +722,22 @@ export function sectionsFor(has) {
   return {
     attention: ATTENTION_PROBES.filter((p) => has(p.permission)).map((p) => p.key),
     /** Document types this caller may SEE waiting. */
-    approvals: Object.keys(REGISTRY).filter((type) => has(`${type}.VIEW`)),
+    approvals: QUEUED_TYPES.filter((type) => has(`${type}.VIEW`)),
     /** Of those, the ones they may actually DECIDE. Always a subset in practice. */
-    decidable: Object.keys(REGISTRY).filter((type) => has(`${type}.APPROVE`)),
+    decidable: QUEUED_TYPES.filter((type) => has(`${type}.APPROVE`)),
     /**
      * Whether the shared approval queue screen is reachable at all.
      *
-     * AppRoutes guards `/approvals` with REPORT.VIEW. Deciding it here keeps
+     * AppRoutes guards the queue with APPROVAL_QUEUE.VIEW. Deciding it here keeps
      * every access question about this screen in this one function, which is
      * the whole argument for the function existing.
      */
-    approvalQueue: has('REPORT.VIEW'),
+    approvalQueue: has('APPROVAL_QUEUE.VIEW'),
     pipeline: STAGES.filter((s) => has(s.permission)).map((s) => s.key),
+    /** The month-by-month series: the same stages, gated the same way. */
+    trend: STAGES.filter((s) => TREND_STAGES.includes(s.key) && has(s.permission)).map(
+      (s) => s.key,
+    ),
     stock: has('INVENTORY.VIEW'),
     activity: has('AUDIT.VIEW'),
     masters: MASTER_COUNTS.filter((m) => has(m.permission)).map((m) => m.key),
@@ -754,16 +758,20 @@ export function sectionsFor(has) {
 export async function build(auth) {
   const allowed = sectionsFor((code) => auth.has(code));
 
-  const [attention, approvals, pipeline, stock, activity, masters] = await Promise.all([
+  const [attention, approvals, pipeline, trend, stock, activity, masters] = await Promise.all([
     buildAttention(allowed.attention),
     buildApprovals(
       allowed.approvals,
       allowed.decidable,
       allowed.approvalQueue ? '/approvals' : null,
     ),
-    buildPipeline(allowed.pipeline),
+    // The pipeline card and the activity feed are no longer drawn, so they
+    // are not built: on a cold connection pool their ~25 queries were most of
+    // the burst that made the first dashboard after login slow.
+    Promise.resolve(null),
+    buildTrend(allowed.trend),
     allowed.stock ? memo('stock', buildStock) : Promise.resolve(null),
-    allowed.activity ? memo('activity', buildActivity) : Promise.resolve(null),
+    Promise.resolve(null),
     buildMasters(allowed.masters),
   ]);
 
@@ -771,6 +779,7 @@ export async function build(auth) {
     attention,
     approvals,
     pipeline,
+    trend,
     stock,
     activity,
     masters,

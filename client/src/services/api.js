@@ -119,6 +119,54 @@ async function refreshAccessToken() {
   return data.data.accessToken;
 }
 
+/*
+ * When the answer did not come from the application at all.
+ *
+ * A gateway in front of it (Azure's, while the app restarts or a request runs
+ * too long) or the body-size limit replies with an HTML page and no `error`
+ * object, and "Something went wrong" tells the user nothing they can act on.
+ */
+const FALLBACK_MESSAGE = {
+  413: 'That file or request is too large to upload. Try a smaller file.',
+  429: 'Too many requests in a short time. Wait a minute and try again.',
+  502: 'The server is restarting. Wait a minute and try again.',
+  503: 'The server is busy or restarting. Wait a minute and try again.',
+  504: 'The server took too long to answer. Check whether the change was saved before trying again.',
+};
+
+/*
+ * A REFUSED FORM SAYS WHAT IS WRONG WITH IT.
+ *
+ * The server's request validation answers "Invalid request body" and puts the
+ * reason for each field in `details.fields` ("Packing must be a whole
+ * number"). A screen that shows `e.message` - most of them - used to show only
+ * the first sentence, which names nothing. The field's own messages are the
+ * message; one Zod wrote for itself ("Required", "Invalid input") gets the
+ * field's name in front so it still says where.
+ */
+const NAMELESS = /^(required|invalid input|invalid|expected .*)$/i;
+const MAX_FIELD_MESSAGES = 3;
+
+function fieldName(path) {
+  const last = path.split('.').filter((p) => !/^\d+$/.test(p)).pop() ?? path;
+  return last.replace(/([a-z0-9])([A-Z])/g, '$1 $2').replace(/_/g, ' ').toLowerCase();
+}
+
+function messageOf(message, details) {
+  const fields = details?.fields;
+  if (!fields || typeof fields !== 'object') return message;
+  const said = [
+    ...new Set(
+      Object.entries(fields).flatMap(([path, messages]) =>
+        [].concat(messages).map((m) => (NAMELESS.test(String(m).trim()) && path !== '_' ? `${fieldName(path)}: ${m}` : String(m)))),
+    ),
+  ];
+  if (!said.length) return message;
+  const shown = said.slice(0, MAX_FIELD_MESSAGES).join('. ');
+  const more = said.length - MAX_FIELD_MESSAGES;
+  return more > 0 ? `${shown}. (and ${more} more)` : shown;
+}
+
 /** Only an expired/invalid token is worth retrying - a revoked session is not. */
 const RETRYABLE = new Set(['TOKEN_EXPIRED', 'TOKEN_INVALID', 'UNAUTHENTICATED']);
 
@@ -183,7 +231,9 @@ api.interceptors.response.use(
 
     return Promise.reject(
       new ApiClientError(
-        response.data?.error?.message ?? 'Something went wrong',
+        messageOf(response.data?.error?.message, response.data?.error?.details)
+          ?? FALLBACK_MESSAGE[response.status]
+          ?? 'Something went wrong',
         response.status,
         code,
         response.data?.error?.details,
@@ -213,9 +263,64 @@ export class ApiClientError extends Error {
 }
 
 /** Unwraps `{ success, data }` so callers deal in plain data. */
+/*
+ * ===========================================================================
+ *  DROPDOWN DATA IS CACHED; NOTHING ELSE IS
+ * ===========================================================================
+ *
+ *  Every form fills its pickers from `/…/options` - buyers, vendors, styles,
+ *  orders, items - and used to fetch each one afresh every time it opened.
+ *  Those answers are now kept for five minutes, and two pickers asking the
+ *  same question at once share one request.
+ *
+ *  Only `/options`. Lists, documents, stock and balances are always read
+ *  fresh: a stale stock figure is worse than a slow one. And the cache is
+ *  emptied by ANY write (see the response interceptor) and on sign-out, so a
+ *  buyer added a second ago is in the next dropdown, and one user never sees
+ *  options fetched under another's permissions.
+ * ---------------------------------------------------------------------------
+ */
+const OPTIONS_TTL_MS = 5 * 60_000;
+const optionsCache = new Map(); // key -> { at, promise }
+
+/*
+ * The report catalogue (`GET /reports`) is cached the same way. It is the list
+ * of report definitions this role may run - fixed in code, changing only with
+ * a deploy or a role change - and the Reports screen used to wait on it, a
+ * full round trip, every time it was opened.
+ */
+const isOptionsLookup = (config) =>
+  (config.method ?? 'get').toLowerCase() === 'get' && /(\/options|^\/reports)$/.test(config.url ?? '');
+
+/** Empties the dropdown cache. Called on sign-out; writes do it themselves. */
+export function clearRequestCache() {
+  optionsCache.clear();
+}
+
+api.interceptors.response.use((response) => {
+  if ((response.config.method ?? 'get').toLowerCase() !== 'get') optionsCache.clear();
+  return response;
+});
+
 export async function request(config) {
-  const { data } = await api(config);
-  return data.data;
+  if (!isOptionsLookup(config)) {
+    const { data } = await api(config);
+    return data.data;
+  }
+
+  const key = `${config.url}?${JSON.stringify(config.params ?? {})}`;
+  let hit = optionsCache.get(key);
+  if (!hit || Date.now() - hit.at > OPTIONS_TTL_MS) {
+    const promise = api(config).then(({ data }) => data.data);
+    hit = { at: Date.now(), promise };
+    optionsCache.set(key, hit);
+    // A failure is not an answer worth keeping.
+    promise.catch(() => {
+      if (optionsCache.get(key) === hit) optionsCache.delete(key);
+    });
+  }
+  // A copy each time, so one screen sorting its list cannot reorder another's.
+  return hit.promise.then((value) => JSON.parse(JSON.stringify(value)));
 }
 
 /**
@@ -282,11 +387,3 @@ export async function requestList(config) {
 }
 
 export default api;
-
-/**
- * The API base, for the few places that need a URL rather than a request —
- * a CSV download the browser performs itself, for instance.
- */
-export function apiBaseUrl() {
-  return api.defaults.baseURL;
-}

@@ -20,6 +20,14 @@ export const getItem = asyncHandler(async (req, res) =>
   ok(res, await service.getItem(req.params.id)),
 );
 
+export const createItem = asyncHandler(async (req, res) =>
+  ok(res, await service.createItem(req.body, actor(req)), 201),
+);
+
+export const itemsFromBoms = asyncHandler(async (req, res) =>
+  ok(res, await service.itemsFromAllBoms(actor(req))),
+);
+
 export const updateItem = asyncHandler(async (req, res) =>
   ok(res, await service.updateItem(req.params.id, req.body, actor(req))),
 );
@@ -156,6 +164,20 @@ export const markRollShade = asyncHandler(async (req, res) =>
   ),
 );
 
+/** An inspection is signed by name, so the actor carries one. */
+const inspector = (req) => ({
+  userId: req.auth.userId,
+  fullName: req.auth.fullName ?? req.auth.username ?? null,
+});
+
+export const inspectRoll = asyncHandler(async (req, res) =>
+  ok(res, await service.inspectRoll(req.params.id, req.body, inspector(req))),
+);
+
+export const inspectRollBatch = asyncHandler(async (req, res) =>
+  ok(res, await service.inspectRollBatch(req.body, inspector(req))),
+);
+
 export const relocateRoll = asyncHandler(async (req, res) =>
   ok(res, await service.relocateRoll(req.params.id, req.body, actor(req))),
 );
@@ -163,6 +185,11 @@ export const relocateRoll = asyncHandler(async (req, res) =>
 // ---------------------------------------------------------------------------
 //  Opening stock
 // ---------------------------------------------------------------------------
+
+/** Whether any opening stock has been loaded yet. */
+export const openingStockStatus = asyncHandler(async (req, res) =>
+  ok(res, await openingStock.status()),
+);
 
 /** What the file would do, written nowhere. */
 export const previewOpeningStock = asyncHandler(async (req, res) =>

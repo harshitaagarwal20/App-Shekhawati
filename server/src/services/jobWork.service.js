@@ -48,7 +48,7 @@ import { normaliseShade } from '../domain/shade.js';
 import { OPTIONS_LIMIT, searchFilter } from '../utils/http.js';
 import { assertValueInList } from './masterList.service.js';
 import { nextNumber, peekNumber } from './documentNumber.service.js';
-import { DEFAULT_LOCATION, postMovement } from './inventory.service.js';
+import { DEFAULT_LOCATION, postMovement, shadeFromList } from './inventory.service.js';
 import * as engine from './approvalEngine.js';
 import { assertNotSelfApproval } from '../domain/makerChecker.js';
 // C3 - the shrinkage master, and the two pure functions that judge a return.
@@ -66,8 +66,6 @@ export const SORTABLE = [
   'status',
   'createdAt',
 ];
-
-export const RECEIPT_SORTABLE = ['receiptNo', 'receiptDate', 'qtyReceived', 'shrinkagePct', 'status'];
 
 const SEARCH = ['dyeIssueNo', 'colourCode', 'content', 'count', 'construction', 'gsm', 'remark'];
 
@@ -206,7 +204,7 @@ const INCLUDE = {
   challans: {
     where: { deletedAt: null },
     orderBy: [{ issueDate: 'asc' }, { issueNo: 'asc' }],
-    select: { id: true, issueNo: true, issueDate: true, fabricQtyIssued: true, uom: true },
+    select: { id: true, issueNo: true, batchNo: true, issueDate: true, fabricQtyIssued: true, uom: true },
   },
   receipts: {
     where: { deletedAt: null },
@@ -425,7 +423,7 @@ async function assertDyeingWanted(process, orderId, tx = prisma) {
   if ((order.colorCode ?? '').trim().toLowerCase() === 'natural') {
     throw ApiError.badRequest(
       `Order ${order.orderNo} is for Natural fabric, which is not dyed. A dyeing job ` +
-        `can only be raised where the order calls for a colour.`,
+        `can only be raised where the order calls for a color.`,
       { field: 'process', orderNo: order.orderNo, orderColour: order.colorCode },
     );
   }
@@ -435,7 +433,9 @@ async function assertDyeingWanted(process, orderId, tx = prisma) {
 async function downstreamUsage(dyeIssueId) {
   const [receipts, gatePasses] = await Promise.all([
     prisma.dyeingReceipt.count({ where: { dyeIssueId, deletedAt: null } }),
-    prisma.gatePass.count({ where: { dyeIssueId, deletedAt: null } }),
+    prisma.gatePass.count({
+      where: { OR: [{ dyeIssueId }, { extraLines: { some: { dyeIssueId } } }], deletedAt: null },
+    }),
   ]);
   return { receipts, gatePasses, total: receipts + gatePasses };
 }
@@ -588,7 +588,7 @@ export async function getById(id) {
   const [usage, gatePasses, movements] = await Promise.all([
     downstreamUsage(id),
     prisma.gatePass.findMany({
-      where: { dyeIssueId: id, deletedAt: null },
+      where: { OR: [{ dyeIssueId: id }, { extraLines: { some: { dyeIssueId: id } } }], deletedAt: null },
       orderBy: { gatePassDate: 'asc' },
       select: {
         id: true,
@@ -684,6 +684,15 @@ export async function create(input, actorId) {
       { field: 'fabricIssueId' },
     );
   }
+  // The fabric issue released the roll for ONE order. Filing the job under a
+  // different one would book order A's fabric to order B.
+  if (fabricIssue && order && fabricIssue.orderId && fabricIssue.orderId !== order.id) {
+    throw ApiError.badRequest(
+      `Fabric issue ${fabricIssue.issueNo} released the roll for a different order than ` +
+        `${order.orderNo}. Raise the job against the issue's own order.`,
+      { field: 'orderId' },
+    );
+  }
   if (issueLine && issueLine.qty.greaterThan(D(fabricIssue.fabricQtyIssued))) {
     throw ApiError.badRequest(
       `Fabric issue ${fabricIssue.issueNo} released ${D(fabricIssue.fabricQtyIssued).toFixed(4)} ` +
@@ -773,6 +782,7 @@ export async function create(input, actorId) {
         rate: D(input.rate),
         amount,
         remark: input.remark ?? null,
+        deliveryDate: input.deliveryDate ? new Date(input.deliveryDate) : null,
         fabricStage: input.fabricStage ?? 'BEFORE_STITCHING',
         // C3 - resolved above, frozen here. Never re-resolved: a lot at the
         // vendor is judged by the bar it left under.
@@ -876,6 +886,21 @@ export async function update(id, input, actorId) {
     await resolveVendor(input.vendorId, input.process ?? existing.process);
   }
 
+  // Fabric already sent on this job was issued against its order. Re-filing
+  // the job under another order would leave that fabric booked to the wrong one.
+  if (
+    input.orderId !== undefined &&
+    input.orderId !== existing.orderId &&
+    D(existing.issuedQty ?? 0).greaterThan(0)
+  ) {
+    throw ApiError.conflict(
+      'Fabric has already gone out on this job against its order, so the job cannot be moved ' +
+        'to a different order. Raise a new job work order for the other order.',
+      { field: 'orderId' },
+    );
+  }
+  if (input.orderId) await resolveOrder(input.orderId);
+
   // Re-checked on edit, not only on create: switching a printing job to dyeing,
   // or re-pointing a dyeing job at a Natural order, would otherwise walk around
   // the rule that create() enforces.
@@ -940,6 +965,9 @@ export async function update(id, input, actorId) {
       ...(input.pinCode !== undefined ? { pinCode: input.pinCode } : {}),
       ...(input.uom !== undefined ? { uom: input.uom } : {}),
       ...(input.remark !== undefined ? { remark: input.remark } : {}),
+      ...(input.deliveryDate !== undefined
+        ? { deliveryDate: input.deliveryDate ? new Date(input.deliveryDate) : null }
+        : {}),
       ...(input.fabricStage !== undefined ? { fabricStage: input.fabricStage } : {}),
       ...(input.standardShrinkageAllowed !== undefined
         ? { standardShrinkageAllowed: D(input.standardShrinkageAllowed) }
@@ -1351,6 +1379,12 @@ export async function receive(id, input, actor) {
               documentId: { in: priorReceipts.map((r) => r.id) },
               direction: 'OUT',
               location: returningFrom,
+              // `sent` is THIS roll's on a multi-roll lot, so what has left
+              // must be this roll's too. Summed across the lot, the second
+              // roll back found the first roll's metres already "left",
+              // went negative, and never left the job worker at all - the
+              // cloth was then counted both there and in the store.
+              ...(line ? { rollId: returningRoll.id } : {}),
             },
             _sum: { qty: true },
           })
@@ -1439,7 +1473,7 @@ export async function receive(id, input, actor) {
         ? { dyeLot: normaliseShade(input.dyeLot) ?? (reshaded ? null : returningRoll.dyeLot) }
         : {}),
       ...(input.shade !== undefined || reshaded
-        ? { shade: normaliseShade(input.shade) ?? (reshaded ? null : returningRoll.shade) }
+        ? { shade: (await shadeFromList(input.shade, { keep: returningRoll.shade })) ?? (reshaded ? null : returningRoll.shade) }
         : {}),
       ...(input.shade || input.dyeLot
         ? { shadeMarkedAt: new Date(), shadeMarkedByName: actor.fullName ?? null }
@@ -1682,6 +1716,7 @@ export async function printView(id) {
     processLabel: meta.label,
     jobNo: job.dyeIssueNo,
     issueDate: job.issueDate,
+    deliveryDate: job.deliveryDate,
     status: job.status,
     fabricStage: job.fabricStage,
     vendor: {
@@ -1726,6 +1761,8 @@ export async function printView(id) {
       rate: D(job.rate).toFixed(4),
       amount: D(job.amount).toFixed(2),
       receivedQty: D(job.receivedQty).toFixed(4),
+      // What the job worker is expected to send back, after the allowed loss.
+      expectedReturnQty: job.expectedReturnQty != null ? D(job.expectedReturnQty).toFixed(4) : null,
       lossLabel: meta.lossLabel,
       shrinkagePctDisplay: D(job.shrinkagePct).mul(100).toDecimalPlaces(2).toFixed(2),
       standardShrinkagePctDisplay: D(job.standardShrinkageAllowed)

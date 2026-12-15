@@ -77,7 +77,7 @@ export const vendorQuotations = [
   { quotationNo: 'QT-004', quotationDate: '2026-08-08', item: 'Fabric', subCategory: '12 oz', vendorName: 'Rajasthan Fabrics', rateQuoted: '182', uom: 'Mtrs', qty: '6200', authorisedBy: 'Dinesh Sir', authorisationStatus: 'APPROVED', remarks: 'For B9646IS', orderNo: 'B9646IS' },
   { quotationNo: 'QT-005', quotationDate: '2026-08-09', item: 'Accessories', accessoriesItem: 'Zipper', vendorName: 'Metro Accessories', rateQuoted: '4', uom: 'Pcs', qty: '12000', authorisedBy: 'Dinesh Sir', authorisationStatus: 'PENDING', remarks: 'Zippers - awaiting sample', orderNo: 'B9658IS' },
   { quotationNo: 'QT-006', quotationDate: '2026-08-11', item: 'Fabric', subCategory: '10 oz', vendorName: 'Rajasthan Fabrics', rateQuoted: '165', uom: 'Mtrs', qty: '3400', authorisedBy: 'Dinesh Sir', authorisationStatus: 'APPROVED', remarks: 'Recycled cotton', orderNo: 'B9658IS' },
-  { quotationNo: 'QT-007', quotationDate: '2026-08-13', item: 'Label', accessoriesItem: 'Woven Label', vendorName: 'Metro Accessories', rateQuoted: '3', uom: 'Pcs', qty: '20000', authorisedBy: 'Dinesh Sir', authorisationStatus: 'APPROVED', remarks: 'Woven labels', orderNo: 'B9646IS' },
+  { quotationNo: 'QT-007', quotationDate: '2026-08-13', item: 'Accessories', accessoriesItem: 'Woven Label', vendorName: 'Metro Accessories', rateQuoted: '3', uom: 'Pcs', qty: '20000', authorisedBy: 'Dinesh Sir', authorisationStatus: 'APPROVED', remarks: 'Woven labels', orderNo: 'B9646IS' },
 ];
 
 /**
@@ -251,23 +251,127 @@ export const cuttingIssues = [
  *
  * hardCeilingPct is the point past which an excess cannot be authorised at
  * all, only refused. Null means an approver may allow any excess with a
- * reason.
+ * reason. Purchase orders and receipts read the percentage alone, so their
+ * rules carry no ceiling.
+ *
+ * Only document types something reads are here (RULE_CONSUMERS in
+ * excess.service.js). Item-category tolerances - accessories 1% order / 3%
+ * receipt - live in the tolerance master (C2), and job-work shrinkage in the
+ * shrinkage master (C3); rows for them here were shadowed and never read.
  */
 export const excessRules = [
   { scope: 'GLOBAL',        scopeKey: '',               documentType: null,             excessPct: '0.02', hardCeilingPct: '0.05', requiresApproval: true,  priority: 0,  basis: 'Default tolerance. Process Documentation s.5: a 2% excess variation is accepted generally.' },
-  { scope: 'DOCUMENT_TYPE', scopeKey: 'PURCHASE_ORDER', documentType: 'PURCHASE_ORDER', excessPct: '0.03', hardCeilingPct: '0.05', requiresApproval: true,  priority: 10, basis: 'PO sheet, note beside the Excess Allowed column: "2-3%".' },
-  { scope: 'ITEM_CATEGORY', scopeKey: 'Accessories',    documentType: 'PURCHASE_ORDER', excessPct: '0.01', hardCeilingPct: '0.03', requiresApproval: true,  priority: 20, basis: 'Process Documentation s.5: accessories may be ordered only 1% over requirement.' },
-  { scope: 'DOCUMENT_TYPE', scopeKey: 'GRN',            documentType: 'GRN',            excessPct: '0.02', hardCeilingPct: '0.05', requiresApproval: true,  priority: 10, basis: 'Process Documentation s.5: a 2% excess variation is accepted on material generally.' },
-  { scope: 'ITEM_CATEGORY', scopeKey: 'Accessories',    documentType: 'GRN',            excessPct: '0.03', hardCeilingPct: '0.03', requiresApproval: true,  priority: 20, basis: 'Process Documentation s.5: accessories may be received up to 3% in excess and no more.' },
-  { scope: 'DOCUMENT_TYPE', scopeKey: 'DYE_ISSUE',      documentType: 'DYE_ISSUE',      excessPct: '0.03', hardCeilingPct: '0.10', requiresApproval: false, priority: 10, basis: 'Process Documentation: 2-3% shrinkage is normal on a dye lot. Advisory - an out-of-tolerance return goes to scrutiny rather than being refused.' },
-  { scope: 'DOCUMENT_TYPE', scopeKey: 'BUYER_ORDER',    documentType: 'BUYER_ORDER',    excessPct: '0.02', hardCeilingPct: '0.10', requiresApproval: true,  priority: 10, basis: 'Order sheet, note on the Excess column: "Approval from dinesh sir".' },
+  { scope: 'DOCUMENT_TYPE', scopeKey: 'PURCHASE_ORDER', documentType: 'PURCHASE_ORDER', excessPct: '0.03', hardCeilingPct: null,   requiresApproval: true,  priority: 10, basis: 'PO sheet, note beside the Excess Allowed column: "2-3%".' },
+  { scope: 'DOCUMENT_TYPE', scopeKey: 'GRN',            documentType: 'GRN',            excessPct: '0.02', hardCeilingPct: null,   requiresApproval: true,  priority: 10, basis: 'Process Documentation s.5: a 2% excess variation is accepted on material generally.' },
+  { scope: 'DOCUMENT_TYPE', scopeKey: 'BUYER_ORDER',    documentType: 'BUYER_ORDER',    excessPct: '0.02', hardCeilingPct: '0.10', requiresApproval: true,  priority: 10, basis: 'Order sheet, note on the Excess column: "Approval from dinesh sir". Up to 2% is granted on entry; above it the Director decides.' },
   { scope: 'DOCUMENT_TYPE', scopeKey: 'CUTTING_ISSUE',  documentType: 'CUTTING_ISSUE',  excessPct: '0.02', hardCeilingPct: '0.05', requiresApproval: true,  priority: 10, basis: 'Cutting beyond the approved plan needs the same authority as ordering beyond the style.' },
+];
+
+/**
+ * FOB cost sheets - one of every status, so the costing screens, the
+ * approval queue and the order margin panel all have something to show.
+ *
+ * Material lines are copied from each style's BOM by the seeder, and each
+ * line's rate is the last APPROVED purchase order on or before `costDate`,
+ * else the last approved quotation - the same match costSheet.service.js
+ * suggests from, only held to the sheet's own date. `rates` overrides that
+ * by BOM line number where no document priced the material yet; a line with
+ * neither stays unpriced, which only a DRAFT may be.
+ *
+ * Percentages are fractions. Every derived figure comes from domain/costing.js.
+ *
+ *   TR-0751-008  v1 SUPERSEDED on quoted rates, v2 APPROVED on PO rates
+ *   TR-0751-009  v1 APPROVED
+ *   TR-0752-101  v1 APPROVED below its 12% margin at the buyer's target
+ *   PU-0330-045  v1 PENDING_APPROVAL - zipper priced by hand, its PO unsigned
+ *   TB-0910-012  v1 REJECTED over target, v2 DRAFT re-costed at one colour
+ *   BS-0455-003  v1 DRAFT - jute handle not priced yet
+ *   PU-0330-046  no costing yet
+ */
+export const costSheets = [
+  {
+    costSheetNo: 'CS-0001', styleNo: 'TR-0751-008', version: 1, orderNo: null, costDate: '2026-08-04',
+    status: 'SUPERSEDED', submittedDate: '2026-08-04', decidedDate: '2026-08-05',
+    currency: 'USD', exchangeRate: '83.20', targetPrice: '3.40',
+    cmtCost: '38', printCost: '0', dyeWashCost: '0', otherCost: '4', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.02', commissionPct: '0.03', marginPct: '0.12',
+    rates: {
+      2: { rate: '11.50', rateSource: 'manual - Metro Accessories rate card' },
+      3: { rate: '2.75', rateSource: 'manual - last season label rate' },
+    },
+    remarks: 'Pre-season costing on the quoted fabric rate',
+  },
+  {
+    costSheetNo: 'CS-0002', styleNo: 'TR-0751-008', version: 2, orderNo: 'B9641IS', costDate: '2026-08-10',
+    status: 'APPROVED', submittedDate: '2026-08-10', decidedDate: '2026-08-11',
+    currency: 'USD', exchangeRate: '83.45', targetPrice: '3.45',
+    cmtCost: '38', printCost: '0', dyeWashCost: '0', otherCost: '4', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.02', commissionPct: '0.03', marginPct: '0.12',
+    rates: { 3: { rate: '3', rateSource: 'manual - Metro Accessories, quotation awaited' } },
+    remarks: 'Revised from CS-0001 (v1) on PO rates for B9641IS',
+  },
+  {
+    costSheetNo: 'CS-0003', styleNo: 'TR-0751-009', version: 1, orderNo: 'B9646IS', costDate: '2026-08-14',
+    status: 'APPROVED', submittedDate: '2026-08-14', decidedDate: '2026-08-16',
+    currency: 'USD', exchangeRate: '83.45', targetPrice: '3.30',
+    cmtCost: '34', printCost: '0', dyeWashCost: '0', otherCost: '4', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.02', commissionPct: '0.03', marginPct: '0.12',
+    rates: {},
+    remarks: null,
+  },
+  {
+    costSheetNo: 'CS-0004', styleNo: 'TR-0752-101', version: 1, orderNo: 'B9652IS', costDate: '2026-08-16',
+    status: 'APPROVED', submittedDate: '2026-08-16', decidedDate: '2026-08-18',
+    currency: 'GBP', exchangeRate: '105.80', targetPrice: '3.40',
+    cmtCost: '52', printCost: '0', dyeWashCost: '18', otherCost: '9', otherCostLabel: 'Base board + packing',
+    overheadPct: '0.08', rejectionPct: '0.025', commissionPct: '0.04', marginPct: '0.12',
+    rates: {},
+    approvalRemarks: 'Accepted at the buyer target - repeat programme, margin below 12% agreed',
+    remarks: 'Olive Green piece-dyed; gusset and base board',
+  },
+  {
+    costSheetNo: 'CS-0005', styleNo: 'PU-0330-045', version: 1, orderNo: 'B9658IS', costDate: '2026-08-17',
+    status: 'PENDING_APPROVAL', submittedDate: '2026-08-18', decidedDate: null,
+    currency: 'EUR', exchangeRate: '90.40', targetPrice: '1.20',
+    cmtCost: '18', printCost: '0', dyeWashCost: '0', otherCost: '2.50', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.02', commissionPct: '0.03', marginPct: '0.12',
+    rates: { 2: { rate: '4.25', rateSource: 'manual - Metro Accessories, PO MA-003 not yet approved' } },
+    remarks: 'Zipper from Metro',
+  },
+  {
+    costSheetNo: 'CS-0006', styleNo: 'TB-0910-012', version: 1, orderNo: 'B9663IS', costDate: '2026-08-18',
+    status: 'REJECTED', submittedDate: '2026-08-18', decidedDate: '2026-08-19',
+    currency: 'USD', exchangeRate: '83.50', targetPrice: '3.60',
+    cmtCost: '36', printCost: '22', dyeWashCost: '0', otherCost: '4', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.03', commissionPct: '0.03', marginPct: '0.15',
+    rates: {},
+    rejectionReason: 'FOB is above the Urban Tote target of USD 3.60. Re-cost the print at one colour and hold margin at 12%.',
+    remarks: 'Two-colour screen print on the front panel',
+  },
+  {
+    costSheetNo: 'CS-0007', styleNo: 'TB-0910-012', version: 2, orderNo: 'B9663IS', costDate: '2026-08-20',
+    status: 'DRAFT', submittedDate: null, decidedDate: null,
+    currency: 'USD', exchangeRate: '83.50', targetPrice: '3.60',
+    cmtCost: '36', printCost: '14', dyeWashCost: '0', otherCost: '4', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.03', commissionPct: '0.03', marginPct: '0.12',
+    rates: {},
+    remarks: 'Revised from CS-0006 (v1) - one-colour print',
+  },
+  {
+    costSheetNo: 'CS-0008', styleNo: 'BS-0455-003', version: 1, orderNo: 'B9670IS', costDate: '2026-08-21',
+    status: 'DRAFT', submittedDate: null, decidedDate: null,
+    currency: 'EUR', exchangeRate: '90.40', targetPrice: '2.40',
+    cmtCost: '30', printCost: '0', dyeWashCost: '0', otherCost: '3', otherCostLabel: 'Polybag + carton share',
+    overheadPct: '0.08', rejectionPct: '0.02', commissionPct: '0.03', marginPct: '0.12',
+    rates: { 1: { rate: '142', rateSource: 'manual - jute mill rate card' } },
+    remarks: 'Jute handle rate awaited',
+  },
 ];
 
 export const documentSequences = [
   { documentType: 'BUYER_ORDER',      scopeKey: '', prefix: 'SO',  separator: '-', padLength: 5, nextNumber: 1,  description: 'Fallback order number when the buyer PO number is not yet known' },
   { documentType: 'VENDOR',           scopeKey: '', prefix: 'VEN', separator: '-', padLength: 3, nextNumber: 8,  description: 'Vendor Master - VEN-001' },
-  { documentType: 'EMPLOYEE',         scopeKey: '', prefix: 'EMP', separator: '-', padLength: 3, nextNumber: 12, description: 'Employee Master - EMP-001' },
+  { documentType: 'EMPLOYEE',         scopeKey: '', prefix: 'EMP', separator: '-', padLength: 3, nextNumber: 23, description: 'Employee Master - EMP-001' },
   { documentType: 'VENDOR_QUOTATION', scopeKey: '', prefix: 'QT',  separator: '-', padLength: 3, nextNumber: 8,  description: 'Vendor Quotation - QT-001' },
   { documentType: 'GATE_PASS',        scopeKey: '', prefix: 'GP',  separator: '-', padLength: 3, nextNumber: 8,  description: 'Gate Pass - GP-001' },
   { documentType: 'GRN',              scopeKey: '', prefix: 'GRN', separator: '-', padLength: 3, nextNumber: 8,  description: 'Goods Receipt Note - GRN-001' },
@@ -286,7 +390,8 @@ export const documentSequences = [
   { documentType: 'PLAN_APPROVAL',    scopeKey: '', prefix: 'PA',  separator: '-', padLength: 3, nextNumber: 8,  description: 'Plan Approval log - PA-001' },
   { documentType: 'CUTTING_ISSUE',    scopeKey: '', prefix: 'CH',  separator: '-', padLength: 3, nextNumber: 8,  description: 'Cutting Issue challan - CH-001' },
   { documentType: 'CUT_PIECES_RECEIPT', scopeKey: '', prefix: 'CPR', separator: '-', padLength: 4, nextNumber: 1,  description: 'Cut pieces received from cutting - CPR-0001' },
-  { documentType: 'COST_SHEET', scopeKey: '', prefix: 'CS', separator: '-', padLength: 4, nextNumber: 1,  description: 'FOB cost sheet of a style - CS-0001' },
+  { documentType: 'COST_SHEET', scopeKey: '', prefix: 'CS', separator: '-', padLength: 4, nextNumber: 9,  description: 'FOB cost sheet of a style - CS-0001' },
+  { documentType: 'DISPATCH', scopeKey: '', prefix: 'DSP', separator: '-', padLength: 4, nextNumber: 1,  description: 'Dispatch, one order - DSP-0001' },
   /*
    * THESE THREE WERE ADDED BY MIGRATIONS AND LEFT OUT OF THIS LIST.
    *
@@ -308,6 +413,7 @@ export const documentSequences = [
   { documentType: 'MATERIAL_PLAN',   scopeKey: '', prefix: 'MP',  separator: '-', padLength: 4, nextNumber: 1, description: 'Material Plan - MP-0001 (migration 20260831000200)' },
   { documentType: 'GRN_REVERSAL',    scopeKey: '', prefix: 'GRV', separator: '-', padLength: 4, nextNumber: 1, description: 'GRN Reversal - GRV-0001 (migration 20260901000200)' },
   { documentType: 'OPENING_BALANCE', scopeKey: '', prefix: 'OB',  separator: '-', padLength: 4, nextNumber: 1, description: 'Opening stock posting - OB-0001 (migration 20261005000200)' },
+  { documentType: 'FABRIC_ISSUE',    scopeKey: 'BATCH', prefix: 'FIB', separator: '-', padLength: 4, nextNumber: 1, description: 'Rolls issued together - FIB-0001 (migration 20261015000100)' },
   // PO IDs run one counter per vendor: "Vendor initial + no" (PO sheet, row 3).
   { documentType: 'PURCHASE_ORDER',   scopeKey: 'RF', prefix: 'RF', separator: '-', padLength: 3, nextNumber: 5, description: 'PO - Rajasthan Fabrics' },
   { documentType: 'PURCHASE_ORDER',   scopeKey: 'MA', prefix: 'MA', separator: '-', padLength: 3, nextNumber: 4, description: 'PO - Metro Accessories' },

@@ -21,8 +21,10 @@ import {
   TextArea,
 } from '../../components/ui.jsx';
 import QuotationForm from './QuotationForm.jsx';
-import { fmtDate, fmtDateTime } from '../../utils/format.js';
+import { fmtDate } from '../../utils/format.js';
 import TableWrap from '../../components/TableWrap.jsx';
+import { Detail, DetailSection, DetailSections, DocTitle, Figure, Figures } from '../shared/Detail.jsx';
+import { WorkflowTrail } from '../../components/workflow.jsx';
 import { PartOfDocument } from '../procurement/DocumentPages.jsx';
 
 
@@ -82,7 +84,7 @@ export default function QuotationDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading quotation..." />
+          <Spinner label="Loading quotation…" />
         </div>
       </div>
     );
@@ -95,7 +97,11 @@ export default function QuotationDetail() {
   return (
     <>
       <PageHeader
-        title={`Quotation ${quotation.quotationNo}`}
+        title={
+          <DocTitle no={quotation.quotationNo}>
+            <StatusBadge status={quotation.authorisationStatus} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/quotations')}>
@@ -130,8 +136,7 @@ export default function QuotationDetail() {
 
       {pending && (
         <Alert kind="warning">
-          This quotation is awaiting authorisation. Nothing can be purchased against it until it is
-          approved.
+          Awaiting authorisation.
           {canApprove && (
             <span className="row" style={{ marginTop: 8 }}>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setDialog('approve')}>
@@ -154,8 +159,7 @@ export default function QuotationDetail() {
 
       {quotation.authorisationStatus === 'APPROVED' && (
         <Alert kind="success">
-          Approved by {quotation.approvedByName} on {fmtDate(quotation.approvedAt)}. A purchase order
-          may be raised against it.
+          Approved by {quotation.approvedByName} on {fmtDate(quotation.approvedAt)}.
         </Alert>
       )}
 
@@ -167,51 +171,52 @@ export default function QuotationDetail() {
         </Alert>
       )}
 
-      {/* --- Quotation details -------------------------------------------- */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Quotation</div>
-        <div className="card-body">
-          <div className="form-grid">
-            <Detail label="Quotation No" value={quotation.quotationNo} mono />
-            <Detail label="Date" value={fmtDate(quotation.quotationDate)} />
-            <Detail label="Vendor" value={`${quotation.vendor?.vendorName} (${quotation.vendor?.vendorCode})`} />
-            <Detail label="Vendor Category" value={quotation.vendor?.category} />
-            <Detail label="Item" value={quotation.item} />
-            <Detail label="Sub Category" value={quotation.subCategory} />
-            <Detail label="Accessories Item" value={quotation.accessoriesItem} />
-            <Detail label="Variety" value={quotation.accessoryType} />
-            <Detail label="UOM" value={quotation.uom} />
-            <Detail label="Order No" value={quotation.order?.orderNo} mono />
-            <Detail label="Buyer" value={quotation.order?.buyer?.buyerName} />
-            <Detail label="Style No" value={quotation.order?.style?.styleNo} mono />
-            <Detail label="Authorised By" value={quotation.authorisedBy} />
-            {quotation.remarks && <Detail label="Remarks" value={quotation.remarks} className="span-2" />}
-            {quotation.rejectionReason && (
-              <Detail label="Rejection Reason" value={quotation.rejectionReason} className="span-2" />
-            )}
-          </div>
+      <Figures>
+        <Figure label="Rate" value={fmtNum(quotation.rateQuoted)} unit={quotation.uom ? `/ ${quotation.uom}` : null} />
+        <Figure label="Quantity" value={fmtNum(quotation.qty)} unit={quotation.uom} />
+        <Figure label="Amount" value={fmtNum(quotation.amount)} />
+        <Figure
+          label="Other quotes"
+          value={competing.count}
+          tone={competing.count > 0 && !competing.isLowestRate ? 'warn' : undefined}
+        />
+      </Figures>
 
-          {!editable.canEdit && (
-            <p className="faint" style={{ fontSize: 12, marginBottom: 0 }}>
-              {usage.purchaseOrders > 0
-                ? `This quotation is locked by ${editable.lockedBy.join(', ')}.`
-                : 'A decided quotation is the record of that decision and does not change. Raise a fresh quotation instead.'}
-            </p>
+      <DetailSections>
+        <DetailSection title="Quotation">
+          <Detail label="Date" value={fmtDate(quotation.quotationDate)} />
+          <Detail label="Vendor" value={quotation.vendor?.vendorName} sub={quotation.vendor?.vendorCode} />
+          <Detail label="Vendor category" value={quotation.vendor?.category} />
+          <Detail label="Authorised by" value={quotation.authorisedBy} />
+          {quotation.remarks && <Detail label="Remarks" value={quotation.remarks} className="span-2" />}
+          {quotation.rejectionReason && (
+            <Detail label="Rejection reason" value={quotation.rejectionReason} className="span-2" />
           )}
-        </div>
-      </div>
+          {!editable.canEdit && usage.purchaseOrders > 0 && (
+            <Detail label="Locked by" value={editable.lockedBy.join(', ')} className="span-2" />
+          )}
+        </DetailSection>
+        <DetailSection title="Material &amp; order">
+          <Detail label="Item" value={quotation.item} />
+          <Detail label="Sub category" value={quotation.subCategory} />
+          <Detail label="Accessories item" value={quotation.accessoriesItem} />
+          <Detail label="Order No" value={quotation.order?.orderNo} mono />
+          <Detail label="Buyer" value={quotation.order?.buyer?.buyerName} />
+          <Detail label="Style No" value={quotation.order?.style?.styleNo} mono />
+        </DetailSection>
+      </DetailSections>
 
       {/* --- Competing quotations ----------------------------------------- */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <span>Competing quotations</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            same item, same order &mdash; {competing.count} other quote(s)
+            {competing.count} other quote(s)
           </span>
         </div>
         {competing.count === 0 ? (
           <div className="card-body muted">
-            No other vendor has quoted for this item on this order.
+            No other quotes.
           </div>
         ) : (
           <TableWrap>
@@ -270,44 +275,7 @@ export default function QuotationDetail() {
       </div>
 
       {/* --- Trail --------------------------------------------------------- */}
-      <div className="card">
-        <div className="card-header">Authorisation trail</div>
-        <TableWrap>
-          <table className="data">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>When</th>
-                <th>Action</th>
-                <th>From &rarr; To</th>
-                <th>By</th>
-                <th>Remarks</th>
-              </tr>
-            </thead>
-            <tbody>
-              {history.map((h) => (
-                <tr key={h.id}>
-                  <td className="faint">{h.sequenceNo}</td>
-                  <td className="nowrap">{fmtDateTime(h.actedAt)}</td>
-                  <td>{h.action.replace(/_/g, ' ')}</td>
-                  <td className="muted">
-                    {h.fromStatus ?? '-'} &rarr; {h.toStatus ?? '-'}
-                  </td>
-                  <td>{h.actedByName ?? '-'}</td>
-                  <td className="muted">{h.remarks ?? '-'}</td>
-                </tr>
-              ))}
-              {history.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted" style={{ padding: 20 }}>
-                    Nothing recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </TableWrap>
-      </div>
+      <WorkflowTrail history={history} title="Authorisation trail" />
 
       {editing && (
         <Modal title={`Edit quotation ${quotation.quotationNo}`} size="wide" onClose={() => setEditing(false)}>
@@ -351,16 +319,6 @@ export default function QuotationDetail() {
   );
 }
 
-function Detail({ label, value, mono, className = '' }) {
-  return (
-    <div className={`field ${className}`}>
-      <label>{label}</label>
-      <div className={mono ? 'mono' : ''} style={{ paddingTop: 2 }}>
-        {value || <span className="faint">-</span>}
-      </div>
-    </div>
-  );
-}
 
 /** The Director's decision on the "Authorisation Status" column. */
 function DecisionDialog({ quotation, mode, onCancel, onDone }) {
@@ -410,7 +368,7 @@ function DecisionDialog({ quotation, mode, onCancel, onDone }) {
             onClick={go}
             disabled={busy || (config.needsReason && text.trim().length < 3)}
           >
-            {busy ? 'Working...' : config.confirm}
+            {busy ? 'Working…' : config.confirm}
           </button>
         </>
       }
@@ -429,7 +387,7 @@ function DecisionDialog({ quotation, mode, onCancel, onDone }) {
           <p className="muted">
             {quotation.competing.isLowestRate
               ? `This is the lowest of ${quotation.competing.count + 1} quotes for this item.`
-              : `${quotation.competing.lowestRateVendor} quoted ${fmtNum(quotation.competing.lowestRate)} — ` +
+              : `${quotation.competing.lowestRateVendor} quoted ${fmtNum(quotation.competing.lowestRate)}, ` +
                 `${fmtNum(quotation.competing.premiumOverLowest)} less on this quantity.`}
           </p>
         )}

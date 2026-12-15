@@ -43,9 +43,12 @@ import {
   fabricScrutinies,
   planApprovals,
   cuttingIssues,
+  costSheets,
   documentSequences,
   excessRules,
 } from './data/transactions.js';
+import { costSheet as computeCostSheet } from '../../src/domain/costing.js';
+import { istDate } from '../../src/utils/dates.js';
 
 dotenv.config();
 
@@ -66,6 +69,20 @@ const SEED_EPOCH = '2026-08-01';
 
 const MAIN_STORE = 'MAIN STORE';
 
+/**
+ * When the Cutting Challan (C5) came in. `fabric_issues_new_rows_need_challan`
+ * requires every cutting issue CREATED after it to quote a challan line, and
+ * exempts the issues that predate it. The workbook's issues are that history,
+ * so they are stamped as created on their own date - and never later than
+ * this, or a run of the seed after the cut-off would be refused for paperwork
+ * that did not exist when the fabric went out.
+ */
+const C5_CUT_OFF = new Date('2026-08-27T00:00:00.000Z');
+
+/** When the C3 migration started the shrinkage rules. */
+const C3_START = new Date('2026-08-27T00:00:00.000Z');
+const beforeC5 = (d) => (d < C5_CUT_OFF ? d : new Date(C5_CUT_OFF.getTime() - 60_000));
+
 /** General material receipt tolerance and the tighter accessories tolerance. */
 const TOLERANCE = { DEFAULT: 0.02, ACCESSORIES: 0.03 };
 
@@ -77,7 +94,35 @@ function log(step) {
 //  0. WIPE  (reverse dependency order)
 // ---------------------------------------------------------------------------
 async function wipe() {
+  // Every table the seed writes has to be here, children before parents: a
+  // table left off is still full on the second run, and its foreign keys
+  // refuse the delete of whatever it points at.
   const order = [
+    // Phase 6 - each points at an order and a style; a line at its dispatch.
+    'dispatchLine',
+    'dispatch',
+    'packingEntry',
+    'needleCheckCarton',
+    // Phase 5 - each points at an order, a style or an employee.
+    'reconciliationReport',
+    'spotRectification',
+    'finishedCheckerRecord',
+    'finalCheckerReport',
+    'internalQualityDefect',
+    'internalQualityCheck',
+    'externalQcInspectionLine',
+    'rejectedRegisterEntry',
+    'alterationEntry',
+    'alterationReceipt',
+    'externalQcAttachment',
+    'externalQcCheckerLine',
+    'externalQcEntry',
+    'pendingReject',
+    'ironingEntry',
+    'hourlyMonitoringEntry',
+    'stitchingRecord',
+    'stockLayerConsumption',
+    'stockCostLayer',
     'stockLedger',
     'stockBalance',
     'cuttingIssue',
@@ -92,10 +137,16 @@ async function wipe() {
     'fabricIssue',
     'fabricRoll',
     'grn',
+    'grnHeader',
     'purchaseOrder',
+    'purchaseOrderHeader',
     'vendorQuotation',
+    'vendorQuotationHeader',
     'planningLine',
     'planning',
+    // Each points at a style (restrict) and maybe an order; its lines cascade.
+    'styleCostSheetLine',
+    'styleCostSheet',
     'buyerOrder',
     'inventoryItem',
     'styleBomLine',
@@ -209,6 +260,13 @@ const USERS = [
   { username: 'merch', fullName: 'Merchandising Desk', email: 'merch@shekhawatiimpex.local', roleCodes: ['MERCHANDISING'], empId: null },
   { username: 'headoffice', fullName: 'Head Office Desk', email: 'ho@shekhawatiimpex.local', roleCodes: ['HEAD_OFFICE'], empId: null },
   { username: 'planner', fullName: 'Planning Desk', email: 'planner@shekhawatiimpex.local', roleCodes: ['MERCHANDISING'], empId: null },
+  // Phase 2 - the unit is read from the employee's Unit / Line.
+  { username: 'anil', fullName: 'Anil Kumar', email: 'anil@shekhawatiimpex.local', roleCodes: ['STITCHING_SUPERVISOR'], empId: 'EMP-002' },
+  { username: 'mahipal', fullName: 'Mahipal Yadav', email: 'mahipal@shekhawatiimpex.local', roleCodes: ['STITCHING_SUPERVISOR'], empId: 'EMP-003' },
+  { username: 'finishing', fullName: 'Ironing Desk', email: 'finishing@shekhawatiimpex.local', roleCodes: ['FINISHING_SUPERVISOR'], empId: null },
+  // Phase 4.
+  { username: 'extqc', fullName: 'External QC Desk', email: 'extqc@shekhawatiimpex.local', roleCodes: ['EXTERNAL_QC_COORDINATOR'], empId: null },
+  { username: 'alteration', fullName: 'Alteration Unit', email: 'alteration@shekhawatiimpex.local', roleCodes: ['ALTERATION_SUPERVISOR'], empId: null },
 ];
 
 async function seedUsers(employeeByEmpId) {
@@ -337,7 +395,21 @@ async function seedOrdersAndPlanning(ctx) {
         effectiveQty: dec(o.orderQty).mul(dec(1).plus(dec(o.excessPct))),
         buyerId: ctx.buyerByName.get(buyerName).id,
         styleId: ctx.styleByNo.get(styleNo).id,
+        // C13 - every order is a set of lines, one per style; the header
+        // figures above are their sum. A workbook row is one style, so one
+        // line - which is what the C13 migration made of every order.
+        lines: {
+          create: [{
+            lineNo: 1,
+            styleId: ctx.styleByNo.get(styleNo).id,
+            colorCode: o.colorCode ?? null,
+            sizeGroup: o.sizeGroup ?? null,
+            orderQty: dec(o.orderQty),
+            effectiveQty: dec(o.orderQty).mul(dec(1).plus(dec(o.excessPct))),
+          }],
+        },
       },
+      include: { lines: true },
     });
     orderByNo.set(row.orderNo, row);
   }
@@ -355,8 +427,11 @@ async function seedOrdersAndPlanning(ctx) {
         planDepartment: p.planDepartment,
         containerNo: p.containerNo,
         orderId: order.id,
-        styleNo: order.styleId ? buyerOrders.find((b) => b.orderNo === p.orderNo).styleNo : '',
-        orderQty: order.orderQty,
+        // A plan is for ONE line of the order: its style and its quantity.
+        orderLineId: order.lines[0].id,
+        styleId: order.lines[0].styleId,
+        styleNo: buyerOrders.find((b) => b.orderNo === p.orderNo).styleNo,
+        orderQty: order.lines[0].orderQty,
         planDate: date(p.planDate),
         status: p.status,
         remarks: p.remarks,
@@ -807,6 +882,7 @@ async function seedProduction(ctx) {
         inventoryItemId: issuedItem ? issuedItem.id : null,
         postedAt: issuedItem ? date(f.issueDate) : null,
         postedByName: issuedItem ? 'Seeded from the workbook' : null,
+        createdAt: beforeC5(date(f.issueDate)),
       },
     });
     issueByNo.set(row.issueNo, row);
@@ -820,19 +896,25 @@ async function seedProduction(ctx) {
     const returned = dyeingReceipts
       .filter((r) => r.dyeIssueNo === d.dyeIssueNo)
       .reduce((sum, r) => sum.plus(dec(r.qtyReceived)), dec(0));
-    const shrinkage = returned.isZero() || issued.isZero()
+    const jobIssued = d.issueNo || returned.greaterThan(0) ? issued : dec(0);
+    // Measured against what was SENT (dye_issues_shrinkage_is_the_formula).
+    const shrinkage = returned.isZero() || jobIssued.isZero()
       ? dec(0)
-      : issued.minus(returned).div(issued).toDecimalPlaces(6);
+      : jobIssued.minus(returned).div(jobIssued).toDecimalPlaces(6);
 
     // C3 - the shrinkage tolerance, resolved from shrinkage_rules exactly as
     // jobWork.create() does, and the expected return computed from it. The
     // column no longer carries a default, which is the point: no lot inherits
     // a tolerance nobody chose.
     const jobVendorId = ctx.vendorByName.get(d.vendorName).id;
+    // The workbook's jobs predate shrinkage_rules, which the C3 migration
+    // started on 27-08-2026 with the figures the code had been enforcing all
+    // along. Resolved on the job's own date, an August job finds no rule and
+    // the seed fails; so a job from before C3 takes the rule as it started.
     const jobShrinkage = await resolveShrinkage(null, {
       process: d.process,
       vendorId: jobVendorId,
-      on: date(d.issueDate),
+      on: date(d.issueDate) < C3_START ? C3_START : date(d.issueDate),
     });
 
     const row = await prisma.dyeIssue.create({
@@ -867,9 +949,25 @@ async function seedProduction(ctx) {
         // sampled row; the Printing sheet is where after-stitching work
         // appears, and it has its own register.
         fabricStage: 'BEFORE_STITCHING',
+        // What went out on the job. These are pre-C3 jobs - work recorded on
+        // fabric already issued - so, as the partial-challans migration
+        // decided for every such job, the whole quantity went out.
+        issuedQty: jobIssued,
         receivedQty: returned,
         shrinkagePct: shrinkage,
         status: d.status,
+        // C16 - a job is a set of rolls; a workbook row is one roll, which is
+        // what the C16 migration made of every job that already existed.
+        rolls: {
+          create: [{
+            lineNo: 1,
+            rollId: ctx.rollByNo.get(d.rollNo).id,
+            qty: dec(d.qty),
+            issuedQty: jobIssued,
+            receivedQty: returned,
+            expectedReturnQty: expectedReturnQty(dec(d.qty), jobShrinkage.tolerance),
+          }],
+        },
       },
     });
     dyeIssueByNo.set(row.dyeIssueNo, row);
@@ -935,12 +1033,20 @@ async function seedProduction(ctx) {
   }
   log(`printings: ${printings.length}`);
 
+  // The workbook names one defect per scrutiny; C4 wants it as a defect line.
+  const defectCategory = (t) =>
+    /dye|shade/i.test(t) ? 'DYEING' : /weav|loom/i.test(t) ? 'WEAVING' : 'OTHER';
+
   for (const s of fabricScrutinies) {
-    await prisma.fabricScrutiny.create({
+    const rollId = ctx.rollByNo.get(s.rollNo).id;
+    // Written unlocked, given its defect line, then locked: C4's trigger
+    // refuses a REWORK or REJECT locked in with nothing found, and it checks
+    // on the insert - before a nested defect line would exist.
+    const scrutiny = await prisma.fabricScrutiny.create({
       data: {
         scrutinyNo: s.scrutinyNo,
         scrutinyDate: date(s.scrutinyDate),
-        rollId: ctx.rollByNo.get(s.rollNo).id,
+        rollId,
         orderId: ctx.orderByNo.get(s.orderNo).id,
         styleId: ctx.styleByNo.get(s.styleNo).id,
         defectType: s.defectType,
@@ -956,9 +1062,22 @@ async function seedProduction(ctx) {
         // go through the amendment path, like any other finalised record.
         decidedAt: date(s.scrutinyDate),
         decidedByName: s.authorisedBy,
-        isLocked: true,
-        lockedAt: date(s.scrutinyDate),
+        defects: {
+          create: [{
+            lineNo: 1,
+            category: defectCategory(s.defectType),
+            defectType: s.defectType,
+            rollId,
+            qty: dec(s.qtyAffected),
+            uom: 'Mtrs',
+            remarks: s.remarks,
+          }],
+        },
       },
+    });
+    await prisma.fabricScrutiny.update({
+      where: { id: scrutiny.id },
+      data: { isLocked: true, lockedAt: date(s.scrutinyDate) },
     });
   }
   log(`fabric scrutinies: ${fabricScrutinies.length}`);
@@ -1326,6 +1445,162 @@ async function seedApprovalHistory(ctx) {
 }
 
 // ---------------------------------------------------------------------------
+//  12a. FOB COST SHEETS
+// ---------------------------------------------------------------------------
+
+/**
+ * The rate costSheet.service.js would have suggested ON THE SHEET'S DATE: the
+ * last approved PO for the material, else the last approved quotation. Read
+ * from the seed data rather than the service, whose lookup is always "latest"
+ * and would price an August sheet off a September PO.
+ */
+function rateOn(line, onDate) {
+  const same = (d) =>
+    d.item === line.itemCategory &&
+    (d.subCategory ?? null) === (line.subCategory ?? null) &&
+    (d.accessoriesItem ?? null) === (line.accessoriesItem ?? null) &&
+    d.uom === line.uom;
+  const latest = (rows, dateOf) =>
+    rows.filter((d) => dateOf(d) <= onDate).sort((a, b) => dateOf(b).localeCompare(dateOf(a)))[0];
+
+  const po = latest(
+    purchaseOrders.filter((p) => same(p) && p.approvalStatus === 'APPROVED'),
+    (p) => p.approvedAt ?? p.poDate,
+  );
+  if (po) return { rate: po.rate, rateSource: `PO ${po.poId}, ${istDate(date(po.poDate))}` };
+
+  const quote = latest(
+    vendorQuotations.filter((q) => same(q) && q.authorisationStatus === 'APPROVED'),
+    (q) => q.quotationDate,
+  );
+  if (quote) {
+    return { rate: quote.rateQuoted, rateSource: `Quotation ${quote.quotationNo}, ${istDate(date(quote.quotationDate))}` };
+  }
+  return { rate: null, rateSource: null };
+}
+
+async function seedCostSheets(ctx) {
+  const merch = await prisma.user.findUnique({ where: { username: 'vinay' } });
+  const director = await prisma.user.findUnique({ where: { username: 'dinesh' } });
+
+  const trail = [];
+  let lineCount = 0;
+  for (const c of costSheets) {
+    const style = ctx.styleByNo.get(c.styleNo);
+    const bom = await prisma.styleBomLine.findMany({
+      where: { styleId: style.id, deletedAt: null, isActive: true },
+      orderBy: { lineNo: 'asc' },
+    });
+
+    const lines = bom.map((b, i) => {
+      const priced = c.rates[b.lineNo] ?? rateOn(b, c.costDate);
+      return {
+        lineNo: i + 1,
+        bomLineNo: b.lineNo,
+        itemCategory: b.itemCategory,
+        subCategory: b.subCategory,
+        accessoriesItem: b.accessoriesItem,
+        colorCode: b.colorCode,
+        description: b.description,
+        uom: b.uom,
+        consumption: b.avgUtilisationPerPiece,
+        wastagePct: b.wastagePct,
+        rate: D(priced.rate),
+        rateSource: priced.rateSource,
+      };
+    });
+
+    const header = {
+      currency: c.currency,
+      exchangeRate: dec(c.exchangeRate),
+      targetPrice: D(c.targetPrice),
+      cmtCost: dec(c.cmtCost),
+      printCost: dec(c.printCost),
+      dyeWashCost: dec(c.dyeWashCost),
+      otherCost: dec(c.otherCost),
+      otherCostLabel: c.otherCostLabel,
+      overheadPct: dec(c.overheadPct),
+      rejectionPct: dec(c.rejectionPct),
+      commissionPct: dec(c.commissionPct),
+      marginPct: dec(c.marginPct),
+    };
+    const result = computeCostSheet(header, lines);
+    if (c.status !== 'DRAFT' && !result.complete) {
+      throw new Error(`${c.costSheetNo} is ${c.status} with ${result.unpricedLines} unpriced line(s)`);
+    }
+
+    const decided = ['APPROVED', 'SUPERSEDED'].includes(c.status);
+    const row = await prisma.styleCostSheet.create({
+      data: {
+        costSheetNo: c.costSheetNo,
+        styleId: style.id,
+        version: c.version,
+        orderId: c.orderNo ? ctx.orderByNo.get(c.orderNo).id : null,
+        costDate: date(c.costDate),
+        status: c.status,
+        ...header,
+        materialCost: result.materialCost,
+        conversionCost: result.conversionCost,
+        overheadAmount: result.overheadAmount,
+        rejectionAmount: result.rejectionAmount,
+        totalCost: result.totalCost,
+        commissionAmount: result.commissionAmount,
+        marginAmount: result.marginAmount,
+        fobInr: result.fobInr,
+        fobPrice: result.fobPrice,
+        marginAtTarget: result.marginAtTarget,
+        submittedAt: date(c.submittedDate),
+        approvedAt: decided ? date(c.decidedDate) : null,
+        approvedById: decided ? director.id : null,
+        approvedByName: decided ? director.fullName : null,
+        rejectionReason: c.rejectionReason ?? null,
+        remarks: c.remarks,
+        createdById: merch.id,
+        updatedById: decided || c.status === 'REJECTED' ? director.id : merch.id,
+        lines: {
+          create: lines.map((l, i) => ({
+            ...l,
+            consumption: dec(l.consumption),
+            wastagePct: dec(l.wastagePct),
+            grossConsumption: result.lines[i].grossConsumption,
+            amount: result.lines[i].amount,
+          })),
+        },
+      },
+    });
+    lineCount += lines.length;
+
+    // The trail the service writes: SUBMITTED, then APPROVED or REJECTED.
+    // Superseding a sheet is not an action anybody takes, so it has no entry.
+    const entry = (sequenceNo, action, fromStatus, toStatus, actor, actedOn, remarks) => ({
+      documentType: 'COST_SHEET',
+      documentId: row.id,
+      documentNo: row.costSheetNo,
+      sequenceNo,
+      action,
+      fromStatus,
+      toStatus,
+      actedById: actor.id,
+      actedByName: actor.fullName,
+      actedAt: date(actedOn),
+      remarks,
+    });
+    if (c.submittedDate) {
+      trail.push(entry(1, 'SUBMITTED', 'DRAFT', 'PENDING_APPROVAL', merch, c.submittedDate, null));
+    }
+    if (decided) {
+      trail.push(entry(2, 'APPROVED', 'PENDING_APPROVAL', 'APPROVED', director, c.decidedDate,
+        c.approvalRemarks ?? `FOB ${result.fobPrice.toFixed(4)} ${c.currency}`));
+    } else if (c.status === 'REJECTED') {
+      trail.push(entry(2, 'REJECTED', 'PENDING_APPROVAL', 'REJECTED', director, c.decidedDate, c.rejectionReason));
+    }
+  }
+
+  await prisma.approvalHistory.createMany({ data: trail });
+  log(`cost sheets: ${costSheets.length} / cost sheet lines: ${lineCount} / trail entries: ${trail.length}`);
+}
+
+// ---------------------------------------------------------------------------
 //  12b. EXCESS RULES  (Phase 17 - no percentage is hardcoded any more)
 // ---------------------------------------------------------------------------
 async function seedExcessRules() {
@@ -1438,6 +1713,8 @@ const COUNTED = [
   ['fabric_scrutinies', 'fabricScrutiny'],
   ['plan_approvals', 'planApproval'],
   ['cutting_issues', 'cuttingIssue'],
+  ['style_cost_sheets', 'styleCostSheet'],
+  ['style_cost_sheet_lines', 'styleCostSheetLine'],
   ['approval_history', 'approvalHistory'],
   ['document_amendments', 'documentAmendment'],
   ['audit_logs', 'auditLog'],
@@ -1470,10 +1747,15 @@ async function main() {
   const masterCtx = await seedMasters();
   await seedUsers(masterCtx.employeeByEmpId);
 
+  // Configuration before transactions: a purchase order with no tolerance-
+  // master row for its category (fabric, packaging) falls back to these rules
+  // as it is seeded, and an order reads its excess band from them. Seeded
+  // last, they did not exist yet when the first fabric PO asked.
+  await seedExcessRules();
+
   // A live deployment starts with users, masters and configuration only - no
   // sample orders, purchases or stock.
   if (process.env.SEED_ESSENTIALS_ONLY === 'true') {
-    await seedExcessRules();
     await seedWorkflowStates();
     await seedSequences();
     await printRowCounts();
@@ -1508,7 +1790,7 @@ async function main() {
 
   await seedStock(ctx8);
   await seedApprovalHistory(ctx8);
-  await seedExcessRules();
+  await seedCostSheets(ctx8);
   await seedWorkflowStates();
   await seedSequences();
 

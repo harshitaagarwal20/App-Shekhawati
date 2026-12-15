@@ -20,12 +20,18 @@ export const summary = asyncHandler(async (req, res) => ok(res, await service.su
 
 export const nextNo = asyncHandler(async (_req, res) => ok(res, await service.nextReceiptNo()));
 
+export const openFabric = asyncHandler(async (req, res) => ok(res, await service.openFabricIssues(req.query)));
+
 export const create = asyncHandler(async (req, res) =>
   ok(res, await service.create(req.body, actor(req)), 201),
 );
 
 export const update = asyncHandler(async (req, res) =>
   ok(res, await service.update(req.params.id, req.body, actor(req))),
+);
+
+export const recordCheck = asyncHandler(async (req, res) =>
+  ok(res, await service.recordCheck(req.params.id, req.body, actor(req))),
 );
 
 export const remove = asyncHandler(async (req, res) =>

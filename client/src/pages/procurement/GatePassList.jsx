@@ -26,12 +26,14 @@ import {
   Spinner,
   StatusBadge,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
-import { fmtDate, fmtEnum, fmtNum } from '../../utils/format.js';
+import { fmtDate, fmtEnum, fmtNum, fmtVendor } from '../../utils/format.js';
 import GatePassForm from './GatePassForm.jsx';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const TYPE_OPTIONS = [
   { value: 'INWARD', label: 'Inward' },
@@ -41,20 +43,6 @@ const STATUS_OPTIONS = [
   { value: 'PENDING', label: 'Pending' },
   { value: 'CLEARED', label: 'Cleared' },
 ];
-/*
- * The seven values of the IssuePurpose enum, worded for a reader.
- *
- * EXPORTED because the pass's own screen offers the same choice when a pass is
- * allocated to a document, and it was reaching for a Master List called
- * "Purpose" that has never existed - so that dropdown came up empty on a field
- * the form marked required. Purpose is an enum in the schema, not a list
- * somebody maintains, so there is nothing to look up: these are the values,
- * and they match `gatePass.validator.js`.
- */
-export const PURPOSE_OPTIONS = [
-  'CUTTING', 'DYEING', 'PRINTING', 'STITCHING', 'RETURN', 'SAMPLING', 'OTHER',
-].map((p) => ({ value: p, label: p.charAt(0) + p.slice(1).toLowerCase() }));
-
 /**
  * What this register can show, and what it shows unasked.
  *
@@ -91,9 +79,9 @@ export default function GatePassList() {
     initialFilters: {
       type: '',
       status: '',
-      purpose: '',
       vendorId: '',
-      withVariation: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
@@ -141,7 +129,7 @@ export default function GatePassList() {
               <TextInput
                 id="gp-search"
                 type="search"
-                placeholder="Search gate pass no, reference, party, item..."
+                placeholder="Search gate pass no, reference, party, item…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -168,37 +156,20 @@ export default function GatePassList() {
             />
           </Field>
 
-          <Field label="Purpose" htmlFor="gp-f-purpose">
-            <EnumSelect
-              id="gp-f-purpose"
-              options={PURPOSE_OPTIONS}
-              placeholder="All"
-              value={list.filters.purpose ?? ''}
-              onChange={(e) => list.setFilter('purpose', e.target.value)}
-            />
-          </Field>
 
           <Field label="Vendor" htmlFor="gp-f-vendor">
             <RecordSelect
               id="gp-f-vendor"
               options={vendorOptions}
-              getLabel={(v) => v.vendorName}
+              getLabel={fmtVendor}
               placeholder="All vendors"
               value={list.filters.vendorId ?? ''}
               onChange={(e) => list.setFilter('vendorId', e.target.value)}
             />
           </Field>
 
-          <div className="field">
-            <label htmlFor="gp-f-var">Deliveries</label>
-            <EnumSelect
-              id="gp-f-var"
-              options={[{ value: 'true', label: 'That did not match' }]}
-              placeholder="All"
-              value={list.filters.withVariation ?? ''}
-              onChange={(e) => list.setFilter('withVariation', e.target.value)}
-            />
-          </div>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -224,7 +195,7 @@ export default function GatePassList() {
               {list.loading && (
                 <tr>
                   <td colSpan={cols.colSpan} className="loading-row">
-                    <Spinner label="Loading gate passes..." />
+                    <Spinner label="Loading gate passes…" />
                   </td>
                 </tr>
               )}

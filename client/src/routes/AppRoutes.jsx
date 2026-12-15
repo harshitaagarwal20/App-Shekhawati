@@ -5,17 +5,19 @@ import { RedirectIfAuthenticated, RequireAuth, RequirePermission } from './Prote
 import { Spinner } from '../components/ui.jsx';
 
 import Login from '../pages/Login.jsx';
+import { REGISTERS } from '../config/registers.jsx';
 const ChangePassword = lazy(() => import('../pages/ChangePassword.jsx'));
 const Dashboard = lazy(() => import('../pages/Dashboard.jsx'));
 const ApprovalsHub = lazy(() => import('../pages/ApprovalsHub.jsx'));
 const Reports = lazy(() => import('../pages/reports/Reports.jsx'));
+const VendorPerformance = lazy(() => import('../pages/reports/VendorPerformance.jsx'));
+const CostAnalysis = lazy(() => import('../pages/reports/CostAnalysis.jsx'));
+const StyleContainerSummary = lazy(() => import('../pages/reports/StyleContainerSummary.jsx'));
 const Forbidden = lazy(() => import('../pages/Errors.jsx').then((m) => ({ default: m.Forbidden })));
 const NotFound = lazy(() => import('../pages/Errors.jsx').then((m) => ({ default: m.NotFound })));
 
 const OrderList = lazy(() => import('../pages/orders/OrderList.jsx'));
 const OrderDetail = lazy(() => import('../pages/orders/OrderDetail.jsx'));
-const CostSheetList = lazy(() => import('../pages/costing/CostSheetPages.jsx').then((m) => ({ default: m.CostSheetList })));
-const CostSheetDetail = lazy(() => import('../pages/costing/CostSheetPages.jsx').then((m) => ({ default: m.CostSheetDetail })));
 
 const PlanningHub = lazy(() => import('../pages/planning/PlanningHub.jsx'));
 const PlanningDetail = lazy(() => import('../pages/planning/PlanningDetail.jsx'));
@@ -49,6 +51,8 @@ const GrnReversalDetail = lazy(() => import('../pages/procurement/GrnReversalDet
 const InventoryHub = lazy(() => import('../pages/inventory/InventoryHub.jsx'));
 const OpeningStockPage = lazy(() => import('../pages/inventory/OpeningStockPage.jsx'));
 const StockSummary = lazy(() => import('../pages/inventory/StockSummary.jsx'));
+const InventoryAnalysis = lazy(() => import('../pages/inventory/InventoryAnalysis.jsx'));
+const StockDetails = lazy(() => import('../pages/inventory/StockDetails.jsx'));
 const StockLedgerPage = lazy(() => import('../pages/inventory/StockLedgerPage.jsx'));
 const RollList = lazy(() => import('../pages/inventory/RollList.jsx'));
 const RollDetail = lazy(() => import('../pages/inventory/RollDetail.jsx'));
@@ -66,24 +70,54 @@ const CuttingIssueList = lazy(() => import('../pages/cutting/CuttingIssuePages.j
 const CuttingIssueForm = lazy(() => import('../pages/cutting/CuttingIssueForm.jsx'));
 // C8 - how long documents sit at each step.
 // C5 - the requirement the cutting floor raises before any fabric is issued.
-const CuttingChallanList = lazy(() => import('../pages/cutting/CuttingChallanPages.jsx').then((m) => ({ default: m.CuttingChallanList })));
-const CuttingChallanDetail = lazy(() => import('../pages/cutting/CuttingChallanPages.jsx').then((m) => ({ default: m.CuttingChallanDetail })));
 // Cut pieces counted in from the cutting department, before issue to stitching.
 const CutPiecesReceiptList = lazy(() => import('../pages/cutting/CutPiecesReceiptPages.jsx').then((m) => ({ default: m.CutPiecesReceiptList })));
 const CutPiecesReceiptDetail = lazy(() => import('../pages/cutting/CutPiecesReceiptPages.jsx').then((m) => ({ default: m.CutPiecesReceiptDetail })));
 
+// Production Phase 2 - stitching, hourly monitoring, printing after stitching.
+const StitchingList = lazy(() => import('../pages/stitching/StitchingPages.jsx').then((m) => ({ default: m.StitchingList })));
+const StitchingDetail = lazy(() => import('../pages/stitching/StitchingPages.jsx').then((m) => ({ default: m.StitchingDetail })));
+const HourlyMonitoring = lazy(() => import('../pages/stitching/HourlyMonitoring.jsx'));
+// Phase 3 - Inline QC, beside stitching.
+const InlineQcList = lazy(() => import('../pages/stitching/InlineQcPages.jsx').then((m) => ({ default: m.InlineQcList })));
+const InlineQcDetail = lazy(() => import('../pages/stitching/InlineQcPages.jsx').then((m) => ({ default: m.InlineQcDetail })));
+const InlineQcActions = lazy(() => import('../pages/stitching/InlineQcPages.jsx').then((m) => ({ default: m.InlineQcActions })));
+const PrintingList = lazy(() => import('../pages/stitching/PrintingPages.jsx').then((m) => ({ default: m.PrintingList })));
+const PrintingDetail = lazy(() => import('../pages/stitching/PrintingPages.jsx').then((m) => ({ default: m.PrintingDetail })));
+
+const IroningList = lazy(() => import('../pages/stitching/IroningPages.jsx').then((m) => ({ default: m.IroningList })));
+const IroningDetail = lazy(() => import('../pages/stitching/IroningPages.jsx').then((m) => ({ default: m.IroningDetail })));
+
+// Phase 4 - External QC, the Alteration Unit, the Rejected Register.
+const ExternalQcList = lazy(() => import('../pages/finishing/ExternalQcPages.jsx').then((m) => ({ default: m.ExternalQcList })));
+const ExternalQcDetail = lazy(() => import('../pages/finishing/ExternalQcPages.jsx').then((m) => ({ default: m.ExternalQcDetail })));
+const AlterationPending = lazy(() => import('../pages/finishing/AlterationPages.jsx').then((m) => ({ default: m.AlterationPending })));
+const AlterationEntries = lazy(() => import('../pages/finishing/AlterationPages.jsx').then((m) => ({ default: m.AlterationEntries })));
+const AlterationEntryDetail = lazy(() => import('../pages/finishing/AlterationPages.jsx').then((m) => ({ default: m.AlterationEntryDetail })));
+const RejectedRegister = lazy(() => import('../pages/finishing/RejectedRegister.jsx'));
+
+// Phase 5 - the final QC sheets, spot rectification and the reconciliation,
+// one descriptor-driven screen each.
+const RegisterPage = lazy(() => import('../pages/quality/RegisterPage.jsx'));
+
 const DocumentPrint = lazy(() => import('../pages/print/DocumentPrint.jsx'));
+// Phase 6 - needle checking, packing, dispatch.
+const NeedleList = lazy(() => import('../pages/shipping/NeedlePages.jsx').then((m) => ({ default: m.NeedleList })));
+const PackingList = lazy(() => import('../pages/shipping/PackingPages.jsx').then((m) => ({ default: m.PackingList })));
+const DispatchList = lazy(() => import('../pages/shipping/DispatchPages.jsx').then((m) => ({ default: m.DispatchList })));
+const DispatchForm = lazy(() => import('../pages/shipping/DispatchPages.jsx').then((m) => ({ default: m.DispatchForm })));
+const DispatchDetail = lazy(() => import('../pages/shipping/DispatchPages.jsx').then((m) => ({ default: m.DispatchDetail })));
 
 const ListMaster = lazy(() => import('../pages/masters/ListMaster.jsx'));
 const Buyers = lazy(() => import('../pages/masters/Buyers.jsx'));
 const Vendors = lazy(() => import('../pages/masters/Vendors.jsx'));
 const Employees = lazy(() => import('../pages/masters/Employees.jsx'));
 const Styles = lazy(() => import('../pages/masters/Styles.jsx'));
+const ItemMaster = lazy(() => import('../pages/masters/ItemMaster.jsx'));
 const ExcessRules = lazy(() => import('../pages/admin/ExcessRules.jsx'));
 
 const Users = lazy(() => import('../pages/admin/Users.jsx'));
 const Roles = lazy(() => import('../pages/admin/Roles.jsx'));
-const Audit = lazy(() => import('../pages/admin/Audit.jsx'));
 
 /**
  * Route table.
@@ -129,7 +163,7 @@ const guarded = (permission, element) => (
 function RouteLoading() {
   return (
     <div className="loading-row">
-      <Spinner label="Loading..." />
+      <Spinner label="Loading…" />
     </div>
   );
 }
@@ -162,7 +196,7 @@ export default function AppRoutes() {
           <Route
             path="/approvals"
             element={(
-              <RequirePermission permissions={['REPORT.VIEW', 'PLAN_APPROVAL.VIEW']}>
+              <RequirePermission permissions={['APPROVAL_QUEUE.VIEW', 'PLAN_APPROVAL.VIEW']}>
                 <ApprovalsHub />
               </RequirePermission>
             )}
@@ -171,12 +205,34 @@ export default function AppRoutes() {
           {/* Fourteen reports, one generic screen. Each report's own permission
               is checked by the API on every run. */}
           <Route path="/reports" element={guarded('REPORT.VIEW', <Reports />)} />
+          {/* Every stage, style-wise or container-wise; each stage behind its own register's VIEW. */}
+          <Route path="/summary" element={guarded('REPORT.VIEW', <StyleContainerSummary />)} />
+          {/* Ask (the assistant) is switched off in the client for now. To bring
+              it back, restore the AssistantPage import above and:
+              <Route path="/assistant" element={guarded('ASSISTANT.VIEW', <AssistantPage />)} />
+              - and the sidebar entry described in config/navigation.js. */}
+          {/* Guarded on any one of its reports' permissions; the screen then
+              offers only the reports the catalogue says this role may run. */}
+          <Route
+            path="/vendor-performance"
+            element={(
+              <RequirePermission permissions={['DYE_ISSUE.VIEW', 'PURCHASE_ORDER.VIEW', 'INVENTORY.VIEW']}>
+                <VendorPerformance />
+              </RequirePermission>
+            )}
+          />
+          <Route
+            path="/cost-analysis"
+            element={(
+              <RequirePermission permissions={['INVENTORY.VIEW']}>
+                <CostAnalysis />
+              </RequirePermission>
+            )}
+          />
 
           {/* --- Orders ---------------------------------------------------- */}
           <Route path="/orders" element={guarded('BUYER_ORDER.VIEW', <OrderList />)} />
           <Route path="/orders/:id" element={guarded('BUYER_ORDER.VIEW', <OrderDetail />)} />
-          <Route path="/cost-sheets" element={guarded('COST_SHEET.VIEW', <CostSheetList />)} />
-          <Route path="/cost-sheets/:id" element={guarded('COST_SHEET.VIEW', <CostSheetDetail />)} />
 
           {/* --- Planning -------------------------------------------------- */}
           {/* One door for both kinds of plan; the hub picks which register to
@@ -255,6 +311,17 @@ export default function AppRoutes() {
             )}
           />
           <Route path="/inventory/stock" element={guarded('INVENTORY.VIEW', <StockSummary />)} />
+          <Route path="/inventory/stock-details" element={guarded('INVENTORY.VIEW', <StockDetails />)} />
+          {/* Either permission: QC holds only FABRIC_ROLL.VIEW and gets the
+              inspection view; the screen offers the views the role may run. */}
+          <Route
+            path="/inventory/analysis"
+            element={(
+              <RequirePermission permissions={['INVENTORY.VIEW', 'FABRIC_ROLL.VIEW']}>
+                <InventoryAnalysis />
+              </RequirePermission>
+            )}
+          />
           <Route
             path="/inventory/stock/ledger"
             element={guarded('STOCK_LEDGER.VIEW', <StockLedgerPage />)}
@@ -296,17 +363,6 @@ export default function AppRoutes() {
 
           {/* --- Cutting: the last module ------------------------------------ */}
 
-          {/* C5. The challan comes BEFORE the issue, both in the process and
-              here: fabric may only be issued against an approved one. */}
-          <Route
-            path="/cutting-challans"
-            element={guarded('CUTTING_CHALLAN.VIEW', <CuttingChallanList />)}
-          />
-          <Route
-            path="/cutting-challans/:id"
-            element={guarded('CUTTING_CHALLAN.VIEW', <CuttingChallanDetail />)}
-          />
-
           <Route
             path="/cut-pieces-receipts"
             element={guarded('CUT_PIECES_RECEIPT.VIEW', <CutPiecesReceiptList />)}
@@ -324,6 +380,38 @@ export default function AppRoutes() {
             path="/cutting-issues"
             element={guarded('CUTTING_ISSUE.VIEW', <CuttingIssueList />)}
           />
+          {/* --- Stitching: Production Phase 2 ---------------------------- */}
+          {/* The literal paths before /stitching/:id, so "hourly" is not read as an id. */}
+          <Route path="/stitching" element={guarded('STITCHING_RECORD.VIEW', <StitchingList />)} />
+          <Route path="/stitching/hourly" element={guarded('HOURLY_MONITORING.VIEW', <HourlyMonitoring />)} />
+          <Route path="/stitching/printing" element={guarded('PRINTING.VIEW', <PrintingList />)} />
+          <Route path="/stitching/printing/:id" element={guarded('PRINTING.VIEW', <PrintingDetail />)} />
+          <Route path="/stitching/:id" element={guarded('STITCHING_RECORD.VIEW', <StitchingDetail />)} />
+          {/* "actions" before :id, for the same reason. */}
+          <Route path="/inline-qc" element={guarded('INLINE_QC.VIEW', <InlineQcList />)} />
+          <Route path="/inline-qc/actions" element={guarded('INLINE_QC.VIEW', <InlineQcActions />)} />
+          <Route path="/inline-qc/:id" element={guarded('INLINE_QC.VIEW', <InlineQcDetail />)} />
+          <Route path="/ironing" element={guarded('IRONING.VIEW', <IroningList />)} />
+          <Route path="/ironing/:id" element={guarded('IRONING.VIEW', <IroningDetail />)} />
+          {/* --- Phase 4: External QC, Alteration Unit, Rejected Register --- */}
+          <Route path="/external-qc" element={guarded('EXTERNAL_QC.VIEW', <ExternalQcList />)} />
+          <Route path="/external-qc/:id" element={guarded('EXTERNAL_QC.VIEW', <ExternalQcDetail />)} />
+          <Route path="/alteration" element={guarded('ALTERATION.VIEW', <AlterationPending />)} />
+          <Route path="/alteration/entries" element={guarded('ALTERATION.VIEW', <AlterationEntries />)} />
+          <Route path="/alteration/entries/:id" element={guarded('ALTERATION.VIEW', <AlterationEntryDetail />)} />
+          <Route path="/rejected-register" element={guarded('REJECTED_REGISTER.VIEW', <RejectedRegister />)} />
+          <Route path="/internal-quality-checks" element={guarded('INTERNAL_QUALITY_CHECK.VIEW', <RegisterPage key="internalQc" descriptor={REGISTERS.internalQc} />)} />
+          <Route path="/finished-checker-records" element={guarded('FINISHED_CHECKER.VIEW', <RegisterPage key="finishedChecker" descriptor={REGISTERS.finishedChecker} />)} />
+          <Route path="/spot-rectifications" element={guarded('SPOT_RECTIFICATION.VIEW', <RegisterPage key="spotRectification" descriptor={REGISTERS.spotRectification} />)} />
+          {/* --- Phase 6: needle checking, packing, dispatch --- */}
+          <Route path="/needle-checking" element={guarded('NEEDLE_DETECTION.VIEW', <NeedleList />)} />
+          <Route path="/packing" element={guarded('PACKING.VIEW', <PackingList />)} />
+          <Route path="/dispatches" element={guarded('DISPATCH.VIEW', <DispatchList />)} />
+          <Route path="/dispatches/new" element={guarded('DISPATCH.CREATE', <DispatchForm />)} />
+          <Route path="/dispatches/:id" element={guarded('DISPATCH.VIEW', <DispatchDetail />)} />
+          <Route path="/dispatches/:id/edit" element={guarded('DISPATCH.EDIT', <DispatchForm />)} />
+          <Route path="/reconciliation-reports" element={guarded('RECONCILIATION_REPORT.VIEW', <RegisterPage key="reconciliation" descriptor={REGISTERS.reconciliation} />)} />
+
           <Route
             path="/cutting-issues/:id"
             element={guarded('CUTTING_ISSUE.VIEW', <CuttingIssueDetail />)}
@@ -341,16 +429,16 @@ export default function AppRoutes() {
           <Route path="/masters/vendors" element={guarded('VENDOR.VIEW', <Vendors />)} />
           <Route path="/masters/employees" element={guarded('EMPLOYEE.VIEW', <Employees />)} />
           <Route path="/masters/styles" element={guarded('STYLE.VIEW', <Styles />)} />
+          <Route path="/masters/items" element={guarded('INVENTORY.VIEW', <ItemMaster />)} />
           <Route
             path="/masters/excess-rules"
-            element={guarded('MASTER_LIST.VIEW', <ExcessRules />)}
+            element={guarded('EXCESS_RULE.VIEW', <ExcessRules />)}
           />
 
           {/* --- Administration ----------------------------------------------- */}
           <Route path="/admin/users" element={guarded('USER.VIEW', <Users />)} />
           <Route path="/admin/roles" element={guarded('ROLE.VIEW', <Roles />)} />
           {/* Read-only. There is no write endpoint behind this screen. */}
-          <Route path="/admin/audit" element={guarded('AUDIT.VIEW', <Audit />)} />
           {/* C8 - read-only too: the views are derived from the approval trail. */}
 
           <Route path="*" element={<NotFound />} />

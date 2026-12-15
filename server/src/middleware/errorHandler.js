@@ -8,7 +8,7 @@
  */
 
 import { Prisma } from '@prisma/client';
-import { ApiError } from '../utils/ApiError.js';
+import { ApiError, ERROR_CODES } from '../utils/ApiError.js';
 import { env } from '../config/env.js';
 
 export function notFound(req, _res, next) {
@@ -22,6 +22,20 @@ function translatePrisma(err) {
         const target = Array.isArray(err.meta?.target)
           ? err.meta.target.join(', ')
           : (err.meta?.target ?? 'field');
+        /*
+         * A roll number is unique within one receipt, and the GRN service and
+         * assertRollNoAvailable() normally refuse a repeat first, by name. If
+         * the index is what caught it, say the same thing in the storeman's
+         * words rather than naming a column.
+         */
+        if (/roll_no/.test(target)) {
+          return new ApiError(
+            409,
+            'A roll number is repeated on this receipt. Each roll number can be used only ' +
+              'once on a receipt - nothing was saved. Check the roll numbers and post again.',
+            { code: ERROR_CODES.DUPLICATE_ROLL_NO, details: { field: 'rollNo' } },
+          );
+        }
         return ApiError.conflict(`A record with this ${target} already exists`, { target });
       }
       case 'P2003':

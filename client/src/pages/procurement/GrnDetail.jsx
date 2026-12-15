@@ -32,11 +32,77 @@ import { useCallback, useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { grns as grnApi, grnReversals as revApi } from '../../services/erp.js';
-import { Alert, PageHeader, Spinner } from '../../components/ui.jsx';
+import { Alert, PageHeader, Spinner, TextInput } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
 import { PartOfDocument } from './DocumentPages.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
+import {
+  Count,
+  Detail,
+  DetailSection,
+  DetailSections,
+  DocTitle,
+  Figure,
+  Figures,
+  TraceChain,
+} from '../shared/Detail.jsx';
 import { fmtDate, fmtEnum, fmtMoney, fmtNum } from '../../utils/format.js';
+
+/**
+ * The vendor's invoice number, which often arrives days after the goods - so it
+ * can be added or corrected here after the receipt is posted. It is saved on
+ * every line of the delivery, so a search by it finds the whole receipt.
+ */
+function InvoiceNoField({ value, canEdit, busy, onSave }) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(value ?? '');
+
+  if (!editing) {
+    return (
+      <span className="row" style={{ gap: 8, alignItems: 'center' }}>
+        {value || <span className="faint">Not entered</span>}
+        {canEdit && (
+          <button
+            type="button"
+            className="btn btn-sm"
+            onClick={() => {
+              setDraft(value ?? '');
+              setEditing(true);
+            }}
+          >
+            {value ? 'Edit' : 'Add'}
+          </button>
+        )}
+      </span>
+    );
+  }
+
+  return (
+    <span className="row" style={{ gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+      <TextInput
+        id="grn-invoice-no"
+        value={draft}
+        maxLength={60}
+        autoFocus
+        onChange={(e) => setDraft(e.target.value)}
+        style={{ maxWidth: 200 }}
+      />
+      <button
+        type="button"
+        className="btn btn-sm btn-primary"
+        disabled={busy}
+        onClick={async () => {
+          const ok = await onSave(draft.trim().toUpperCase());
+          if (ok !== null) setEditing(false);
+        }}
+      >
+        {busy ? 'Saving…' : 'Save'}
+      </button>
+      <button type="button" className="btn btn-sm" disabled={busy} onClick={() => setEditing(false)}>
+        Cancel
+      </button>
+    </span>
+  );
+}
 
 export default function GrnDetail() {
   const { id } = useParams();
@@ -122,7 +188,7 @@ export default function GrnDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading receipt..." />
+          <Spinner label="Loading receipt…" />
         </div>
       </div>
     );
@@ -143,7 +209,13 @@ export default function GrnDetail() {
   return (
     <>
       <PageHeader
-        title={`GRN ${grn.grnNo}`}
+        title={
+          <DocTitle
+            no={grn.grnNo}
+            badge={grn.reversed ? 'Reversed' : grn.posted ? 'Posted' : 'Not posted'}
+            badgeKind={grn.reversed ? 'rejected' : grn.posted ? 'approved' : 'pending'}
+          />
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/grns')}>
@@ -204,17 +276,12 @@ export default function GrnDetail() {
           {fmtDate(reversal?.reversalDate)}
           {reversal?.approvedByName ? `, approved by ${reversal.approvedByName}` : ''}.
           {reversal?.reason ? ` Reason: ${reversal.reason}` : ''}
-          <div className="faint" style={{ marginTop: 6, fontSize: 12 }}>
-            The receipt itself is left as it was — it was posted, and the goods did arrive. The
-            stock was taken back out by a separate counter-entry, which is why both documents are
-            still on the ledger below.
-          </div>
         </Alert>
       )}
 
       {grn.reversalOpen && reversal && (
         <Alert kind="warning">
-          <strong>A reversal is open against this receipt.</strong> {reversal.reversalNo} —{' '}
+          <strong>A reversal is open against this receipt.</strong> {reversal.reversalNo}:{' '}
           {reversal.stateLabel?.toLowerCase()}. {reversal.reason}
           {canDecideReversal && (
             <div style={{ marginTop: 10, display: 'flex', gap: 8, flexWrap: 'wrap' }}>
@@ -262,7 +329,7 @@ export default function GrnDetail() {
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-header">Reverse this receipt</div>
           <div className="card-body">
-            {!eligibility && <Spinner label="Checking whether the goods are still in store..." />}
+            {!eligibility && <Spinner label="Checking whether the goods are still in store…" />}
 
             {eligibility && !eligibility.reversible && (
               <Alert kind="error">
@@ -287,7 +354,7 @@ export default function GrnDetail() {
                     `, writing off ${eligibility.wouldReverse.rollCount} roll(s) (${eligibility.wouldReverse.rollNos.join(', ')})`}
                   {eligibility.wouldReverse.purchaseOrder &&
                     `, and take ${eligibility.wouldReverse.purchaseOrder.poId} from ${eligibility.wouldReverse.purchaseOrder.receivedQty} received to ${eligibility.wouldReverse.purchaseOrder.receivedQtyAfter}`}
-                  . Nothing moves until somebody else approves it.
+                  .
                 </p>
 
                 <label className="field" style={{ display: 'block' }}>
@@ -304,10 +371,6 @@ export default function GrnDetail() {
                     account of what went wrong that anybody will have in a
                     year, so the floor is under "x" rather than a hurdle.
                   */}
-                  <span className="faint" style={{ fontSize: 12 }}>
-                    A sentence, not a keystroke — this is what the approver reads, and what the
-                    record will say a year from now.
-                  </span>
                 </label>
 
                 <div style={{ display: 'flex', gap: 8, marginTop: 12 }}>
@@ -323,7 +386,7 @@ export default function GrnDetail() {
                         setReversing(false);
                         setBanner({
                           kind: 'success',
-                          text: `${made.reversalNo} raised and sent for approval. Nothing has moved yet — the stock comes back out when it is signed.`,
+                          text: `${made.reversalNo} raised and sent for approval.`,
                         });
                       }
                     }}
@@ -358,6 +421,55 @@ export default function GrnDetail() {
         </Alert>
       )}
 
+      <Figures>
+        <Figure
+          label="Received"
+          value={fmtNum(assessment.receivingQty)}
+          unit={grn.uom}
+          tone={grn.toleranceBreached ? 'bad' : undefined}
+        />
+        <Figure label="Ordered" value={fmtNum(assessment.orderQty)} unit={grn.uom} />
+        <Figure label="Outstanding on PO" value={fmtNum(assessment.outstandingQty)} unit={grn.uom} />
+        <Figure label="Rate" value={fmtNum(assessment.inventoryRate, { decimals: 4 })} />
+        <Figure label="Payable" value={fmtMoney(assessment.payableAmount)} />
+      </Figures>
+
+      <DetailSections>
+        <DetailSection title="Receipt">
+          <Detail label="Date" value={fmtDate(grn.grnDate)} />
+          <Detail label="Bill No" value={grn.billNo} />
+          <Detail
+            label="Invoice No"
+            showEmpty
+            value={
+              <InvoiceNoField
+                value={grn.invoiceNo}
+                canEdit={can('GRN.EDIT') && !grn.reversed}
+                busy={busy === 'invoice'}
+                onSave={(v) => act('invoice', () => grnApi.update(grn.id, { invoiceNo: v || null }))}
+              />
+            }
+          />
+          <Detail label="Purpose" value={fmtEnum(grn.purpose)} />
+          <Detail label="Location" value={grn.location} />
+          <Detail label="Posted by" value={grn.postedByName} />
+          {grn.remarks && <Detail label="Remarks" value={grn.remarks} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Vendor &amp; material">
+          <Detail label="Vendor" value={grn.vendor?.vendorName} sub={grn.vendor?.vendorCode} />
+          <Detail label="Item" value={grn.item} />
+          {/* Typed on the PO; shown here so the store checks the right button arrived. */}
+          <Detail label="HSN Code" value={grn.hsnCode} />
+          <Detail
+            label="Stock item"
+            value={grn.inventoryItem?.itemCode}
+            sub={grn.inventoryItem?.description}
+            mono
+            className="span-2"
+          />
+        </DetailSection>
+      </DetailSections>
+
       <TraceChain
         title="Traceability"
         chain={traceability.chain}
@@ -366,7 +478,7 @@ export default function GrnDetail() {
           traceability.orderNo && {
             label: 'Buyer Order',
             value: traceability.orderNo,
-            sub: `${traceability.buyerName ?? ''} · ${traceability.styleNo ?? ''}`,
+            sub: `${traceability.buyerName ?? ''}, ${traceability.styleNo ?? ''}`,
           },
           traceability.quotationNo && { label: 'Quotation', value: traceability.quotationNo },
           purchaseOrder && {
@@ -383,41 +495,12 @@ export default function GrnDetail() {
         ].filter(Boolean)}
       />
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Receipt</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="GRN No" value={grn.grnNo} mono />
-            <Detail label="Date" value={fmtDate(grn.grnDate)} />
-            <Detail label="Bill No" value={grn.billNo} />
-            <Detail label="Purpose" value={fmtEnum(grn.purpose)} />
-            <Detail label="Vendor" value={`${grn.vendor?.vendorName} (${grn.vendor?.vendorCode})`} />
-            <Detail label="Item" value={grn.item} />
-            {/* Typed on the PO; shown here so the store checks the right button arrived. */}
-            <Detail label="Variety" value={purchaseOrder?.accessoryType} />
-            <Detail
-              label="Stock item"
-              value={grn.inventoryItem?.itemCode}
-              sub={grn.inventoryItem?.description}
-              mono
-            />
-            <Detail label="HSN Code" value={grn.hsnCode} />
-            <Detail label="UOM" value={grn.uom} />
-            <Detail label="Location" value={grn.location} />
-            <Detail label="Posted by" value={grn.postedByName} />
-            <Detail label="Payable" value={fmtMoney(assessment.payableAmount)} sub="payment is made on the quantity actually received" />
-            {grn.remarks && <Detail label="Remarks" value={grn.remarks} className="span-2" />}
-          </DetailGrid>
-        </div>
-      </div>
-
       {/* --- The rolls this receipt created ------------------------------- */}
       {rolls.length > 0 && (
         <div className="card" style={{ marginBottom: 16 }}>
           <div className="card-header">
-            <span>Fabric rolls created</span>
-            <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-              {rolls.length} roll(s) — created in the same transaction as the receipt
+            <span>
+              Fabric rolls <Count n={rolls.length} />
             </span>
           </div>
           <TableWrap>
@@ -428,7 +511,7 @@ export default function GrnDetail() {
                   <th className="num">Received</th>
                   <th className="num">Balance</th>
                   <th>UOM</th>
-                  <th>Colour</th>
+                  <th>Color</th>
                   <th>GSM</th>
                   <th className="num">Width</th>
                   <th>Stage</th>
@@ -458,15 +541,13 @@ export default function GrnDetail() {
       {/* --- The ledger entries this receipt wrote ------------------------ */}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
-          <span>Stock movements</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            written in the same transaction — the receipt is only true if these are
+          <span>
+            Stock movements{' '}
+            {movements.length > 0 && <Count n={movements.length} />}
           </span>
         </div>
         {movements.length === 0 ? (
-          <div className="card-body muted">
-            No stock movements. This receipt never reached the ledger.
-          </div>
+          <div className="card-body muted">No stock movements.</div>
         ) : (
           <TableWrap>
             <table className="data">

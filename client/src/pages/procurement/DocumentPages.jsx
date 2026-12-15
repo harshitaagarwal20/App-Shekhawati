@@ -19,10 +19,11 @@
  */
 
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { PurchaseOrderSheet } from '../print/DocumentPrint.jsx';
 import {
+  gatePasses as gpApi,
   grns as grnApi,
   orders as ordersApi,
   purchaseOrders as poApi,
@@ -31,6 +32,7 @@ import {
 } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   EnumSelect,
   Field,
   MasterSelect,
@@ -42,13 +44,17 @@ import {
   StatusBadge,
   TextArea,
   TextInput,
-  VarietySelect,
 } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
-import { fmtDate, fmtDateTime } from '../../utils/format.js';
+import ItemMasterSelect, { itemDetail, lineFromItem, matchItem, useMasterItems } from '../../components/ItemMasterSelect.jsx';
+import RollImport, { rollsTotal } from '../../components/RollImport.jsx';
+import PurchaseOrderForm from './PurchaseOrderForm.jsx';
+import { fmtDate, fmtDateTime, fmtOrder, fmtOrderStyle, fmtVendor, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
+import { DocTitle, Figure, Figures } from '../shared/Detail.jsx';
 
-const today = () => new Date().toISOString().slice(0, 10);
+// Kolkata's calendar date, not UTC's - before 05:30 IST those differ by a day.
+const today = todayInput;
 const money = (v) =>
   v === null || v === undefined || v === '' || Number.isNaN(Number(v))
     ? '-'
@@ -56,10 +62,20 @@ const money = (v) =>
 const qty = (v) => (v === null || v === undefined ? '-' : Number(v).toLocaleString('en-IN', { maximumFractionDigits: 4 }));
 const isAccessory = (l) => l.item === 'Accessories' || Boolean(l.accessoriesItem);
 const isStationery = (l) => l.item === 'Stationery';
-const describe = (l) =>
-  [l.item, l.subCategory, l.accessoriesItem, l.accessoryType, l.size ? `Size ${l.size}` : null, l.colorCode]
+/**
+ * The item as it was picked on the PO - category and sub-category ("Fabric
+ * 10 oz"), or the accessory for an accessory line - without the colour, GSM
+ * and content the stock item's long description strings together. Colour has
+ * its own column wherever this is used.
+ */
+const itemName = (l) =>
+  [l.item, l.subCategory || l.accessoriesItem]
     .filter(Boolean)
-    .join(' · ');
+    .join(' ') || '-';
+const describe = (l) =>
+  [l.item, l.subCategory, l.accessoriesItem, l.size ? `Size ${l.size}` : null, l.colorCode]
+    .filter(Boolean)
+    .join(', ');
 
 const DOC_BADGE = {
   PENDING: 'badge-pending',
@@ -92,8 +108,12 @@ function lineOfError(e) {
   return m ? Number(m[1]) : null;
 }
 
-/** The fields of one material, shared by the PO and quotation line grids. */
-function MaterialCells({ line, set }) {
+/**
+ * The fields of one material, shared by the PO and quotation line grids.
+ * `fabricSpec` adds GSM and content under a fabric's sub category - a PO
+ * cannot be approved for fabric without them.
+ */
+function MaterialCells({ line, set, fabricSpec = false }) {
   const acc = isAccessory(line);
   return (
     <>
@@ -104,7 +124,10 @@ function MaterialCells({ line, set }) {
               item: e.target.value,
               subCategory: '',
               accessoriesItem: '',
-              accessoryType: '',
+              gsm: '',
+              content: '',
+              // What came with the old item (its quotation, GSM) is not this one's.
+              carry: undefined,
               // Stationery is never ordered against a style.
               ...(e.target.value === 'Stationery' ? { orderMode: 'BULK' } : {}),
             })
@@ -115,30 +138,68 @@ function MaterialCells({ line, set }) {
           <StationerySelect value={line.subCategory} currentValue={line.subCategory} aria-label="Stationery item"
             onChange={(e) => set({ subCategory: e.target.value })} />
         ) : acc ? (
-          <>
-            {/* Changing the item clears the variety: a button variety means
-                nothing on a zipper. */}
-            <MasterSelect listCode="AccessoriesItem" value={line.accessoriesItem} currentValue={line.accessoriesItem}
-              aria-label="Accessories item" onChange={(e) => set({ accessoriesItem: e.target.value, accessoryType: '' })} />
-            <div style={{ marginTop: 4 }}>
-              <VarietySelect accessoriesItem={line.accessoriesItem} value={line.accessoryType}
-                currentValue={line.accessoryType} aria-label="Variety"
-                onChange={(e) => set({ accessoryType: e.target.value })} />
-            </div>
-          </>
+          <MasterSelect listCode="AccessoriesItem" value={line.accessoriesItem} currentValue={line.accessoriesItem}
+            aria-label="Accessories item" onChange={(e) => set({ accessoriesItem: e.target.value })} />
         ) : (
-          <MasterSelect listCode="FabricSubCat" value={line.subCategory} currentValue={line.subCategory}
-            aria-label="Sub category" onChange={(e) => set({ subCategory: e.target.value })} />
+          <>
+            <MasterSelect listCode="FabricSubCat" value={line.subCategory} currentValue={line.subCategory}
+              aria-label="Sub category" onChange={(e) => set({ subCategory: e.target.value })} />
+            {fabricSpec && (
+              <>
+                <div style={{ marginTop: 4 }}>
+                  <MasterSelect listCode="GSM" value={line.gsm} currentValue={line.gsm} placeholder="GSM…"
+                    aria-label="GSM" onChange={(e) => set({ gsm: e.target.value })} />
+                </div>
+                <div style={{ marginTop: 4 }}>
+                  <MasterSelect listCode="FabricContent" value={line.content} currentValue={line.content}
+                    placeholder="Content…" aria-label="Fabric content" onChange={(e) => set({ content: e.target.value })} />
+                </div>
+              </>
+            )}
+          </>
         )}
       </td>
       <td style={{ minWidth: 120 }}>
-        <MasterSelect listCode="ColorCode" value={line.colorCode} currentValue={line.colorCode} aria-label="Colour"
+        <MasterSelect listCode="ColorCode" value={line.colorCode} currentValue={line.colorCode} aria-label="Color"
           onChange={(e) => set({ colorCode: e.target.value })} />
       </td>
-      <td style={{ minWidth: 90 }}>
+      <td style={{ minWidth: 130 }}>
         <MasterSelect listCode="UOM" value={line.uom} currentValue={line.uom} aria-label="UOM"
           onChange={(e) => set({ uom: e.target.value })} />
       </td>
+    </>
+  );
+}
+
+/**
+ * A purchase order line's item, taken from the Item Master: one picker in the
+ * Item column, and what it fills shown read-only beside it. Same four columns
+ * as MaterialCells, so the grid keeps its shape.
+ */
+function MasterItemCells({ line, set, items }) {
+  const picked = matchItem(items, line);
+  const shown = picked ?? line;
+  return (
+    <>
+      <td style={{ minWidth: 280 }}>
+        <ItemMasterSelect
+          items={items}
+          line={line}
+          aria-label="Item"
+          onPick={(i) =>
+            set({
+              ...lineFromItem(i, line),
+              // What came with the old item (its quotation) is not this one's.
+              carry: undefined,
+              // Stationery is never ordered against a style.
+              ...(i.itemCategory === 'Stationery' ? { orderMode: 'BULK' } : {}),
+            })
+          }
+        />
+      </td>
+      <td className="im-readonly">{itemDetail(shown) || <span className="faint">-</span>}</td>
+      <td className="im-readonly">{shown.colorCode || <span className="faint">-</span>}</td>
+      <td className="im-readonly">{shown.uom || <span className="faint">-</span>}</td>
     </>
   );
 }
@@ -153,7 +214,7 @@ function NumCell({ value, onChange, label, width = 110 }) {
 }
 
 const blankPoLine = () => ({
-  key: key(), item: '', subCategory: '', accessoriesItem: '', accessoryType: '', size: '', colorCode: '', uom: '',
+  key: key(), item: '', subCategory: '', accessoriesItem: '', gsm: '', content: '', count: '', colorCode: '', uom: '',
   orderQty: '', rate: '', hsnCode: '', orderMode: 'AS_PER_STYLE', orderId: '', containerNo: '', remarks: '',
 });
 
@@ -162,15 +223,93 @@ const ORDER_MODES = [
   { value: 'BULK', label: 'Bulk' },
 ];
 
+/** A PO line for one BOM material the order needs, at its requirement. */
+const bomPoLine = (m, orderId) => ({
+  ...blankPoLine(),
+  orderId: orderId ?? '',
+  item: m.itemCategory,
+  subCategory: m.subCategory ?? '',
+  accessoriesItem: m.accessoriesItem ?? '',
+  gsm: m.gsm ?? '',
+  content: m.content ?? '',
+  count: m.count ?? '',
+  colorCode: m.colorCode ?? '',
+  uom: m.uom,
+  orderQty: m.qty,
+  hsnCode: m.hsnCode ?? '',
+  orderMode: 'AS_PER_STYLE',
+});
+const materialKey = (l) =>
+  [l.item, l.subCategory, l.accessoriesItem, l.colorCode, l.gsm, l.count, l.uom].map((v) => v || '').join('|');
+const isBlankLine = (l) => !l.item && !l.orderQty && l.rate === '';
+
+/**
+ * The single PO form's values as this grid's first line, when "Add an item"
+ * there brought them here. What the grid has no column for - the quotation
+ * and the excess - rides along in `carry` and is sent as typed.
+ */
+function lineFromPo(v) {
+  if (!v?.item) return null;
+  const s = (x) => (x === undefined || x === null ? '' : String(x));
+  return {
+    ...blankPoLine(),
+    item: v.item,
+    subCategory: s(v.subCategory),
+    accessoriesItem: s(v.accessoriesItem),
+    gsm: s(v.gsm),
+    content: s(v.content),
+    count: s(v.count),
+    colorCode: s(v.colorCode),
+    uom: s(v.uom),
+    orderQty: s(v.orderQty),
+    rate: s(v.rate),
+    hsnCode: s(v.hsnCode),
+    orderMode: v.orderMode || 'AS_PER_STYLE',
+    orderId: s(v.orderId),
+    remarks: s(v.remarks),
+    carry: {
+      quotationId: v.quotationId || undefined,
+      styleId: v.styleId || undefined,
+      excessAllowed:
+        v.excessAllowedPct === '' || v.excessAllowedPct === undefined
+          ? undefined
+          : String(Number(v.excessAllowedPct) / 100),
+    },
+  };
+}
+
 // ===========================================================================
 //  PURCHASE ORDER - new document
 // ===========================================================================
 
 export function PoDocumentForm() {
+  // What can be bought: the Item Master's active items.
+  const masterItems = useMasterItems();
   const navigate = useNavigate();
+  const fromPo = useLocation().state?.fromPo;
   const { vendors, orders } = useVendorsAndOrders();
-  const [head, setHead] = useState({ vendorId: '', poDate: today(), orderId: '', containerNo: '', deliveryDate: '', paymentTerms: '', headerRemarks: '' });
-  const [lines, setLines] = useState([blankPoLine()]);
+  const [head, setHead] = useState({
+    vendorId: fromPo?.vendorId ?? '',
+    poDate: fromPo?.poDate || today(),
+    orderId: fromPo?.orderId ?? '',
+    containerNo: fromPo?.containerNo ?? '',
+    address: fromPo?.address ?? '',
+    deliveryDate: '',
+    paymentTerms: '',
+    headerRemarks: '',
+  });
+  // Choosing the vendor fills the delivery address from the Vendor Master;
+  // it stays editable, and a vendor with none leaves what was typed.
+  function setHeadVendor(e) {
+    const v = (vendors ?? []).find((x) => x.id === e.target.value);
+    setHead((h) => ({ ...h, vendorId: e.target.value, address: v?.address || h.address }));
+  }
+  const [lines, setLines] = useState(() => {
+    const first = lineFromPo(fromPo);
+    return first
+      ? [first, { ...blankPoLine(), orderMode: first.orderMode, orderId: first.orderId }]
+      : [blankPoLine()];
+  });
   const [error, setError] = useState('');
   const [badLine, setBadLine] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -178,6 +317,61 @@ export function PoDocumentForm() {
   const setH = (k) => (e) => setHead((h) => ({ ...h, [k]: e.target.value }));
   const setLine = (k, patch) => setLines((ls) => ls.map((l) => (l.key === k ? { ...l, ...patch } : l)));
   const total = lines.reduce((a, l) => a + (Number(l.orderQty) || 0) * (Number(l.rate) || 0), 0);
+
+  /** The header order is shown on every line that follows it, and moves them with it. */
+  function setHeadOrder(e) {
+    const next = e.target.value;
+    setLines((ls) => ls.map((l) => (!l.orderId || l.orderId === head.orderId ? { ...l, orderId: next } : l)));
+    // The order's container too, unless a different one has been typed.
+    const containerOf = (id) => orders.find((o) => o.id === id)?.containerNo ?? '';
+    setHead((h) => ({
+      ...h,
+      orderId: next,
+      containerNo: !h.containerNo || h.containerNo === containerOf(h.orderId) ? containerOf(next) : h.containerNo,
+    }));
+  }
+  const addLine = () =>
+    setLines((ls) => {
+      const last = ls[ls.length - 1];
+      return [...ls, { ...blankPoLine(), orderMode: last?.orderMode ?? 'AS_PER_STYLE', orderId: last?.orderId || head.orderId }];
+    });
+  const removeLine = (k) => setLines((ls) => ls.filter((x) => x.key !== k));
+
+  /*
+   * The order's styles already say what has to be bought, so its BOM fills the
+   * grid: one line per material, at the server's requirement for the effective
+   * order quantity. Automatic while the grid is still empty; afterwards the
+   * button adds only the materials not on it yet, so nothing typed is lost.
+   */
+  const [materials, setMaterials] = useState([]);
+  const fillFromBom = useCallback((list, orderId) => {
+    setLines((ls) => {
+      const kept = ls.filter((l) => !isBlankLine(l));
+      const have = new Set(kept.map(materialKey));
+      const added = list.map((m) => bomPoLine(m, orderId)).filter((l) => !have.has(materialKey(l)));
+      const next = [...kept, ...added];
+      return next.length ? next : [blankPoLine()];
+    });
+  }, []);
+  useEffect(() => {
+    if (!head.orderId) {
+      setMaterials([]);
+      return;
+    }
+    let live = true;
+    ordersApi
+      .get(head.orderId)
+      .then((o) => {
+        if (!live) return;
+        const list = o.materials ?? [];
+        setMaterials(list);
+        setLines((ls) => (ls.every(isBlankLine) && list.length ? list.map((m) => bomPoLine(m, head.orderId)) : ls));
+      })
+      .catch(() => live && setMaterials([]));
+    return () => {
+      live = false;
+    };
+  }, [head.orderId]);
   const ready = head.vendorId && lines.every((l) => l.item && l.uom && Number(l.orderQty) > 0 && l.rate !== '');
 
   async function save() {
@@ -193,12 +387,14 @@ export function PoDocumentForm() {
         deliveryDate: head.deliveryDate || null,
         paymentTerms: head.paymentTerms || undefined,
         headerRemarks: head.headerRemarks || undefined,
+        address: head.address.trim() || undefined,
         lines: lines.map((l) => ({
           item: l.item,
           subCategory: isAccessory(l) ? undefined : l.subCategory || undefined,
           accessoriesItem: isAccessory(l) ? l.accessoriesItem || undefined : undefined,
-          accessoryType: isAccessory(l) ? l.accessoryType || undefined : undefined,
-          size: l.size.trim() || undefined,
+          gsm: isAccessory(l) || isStationery(l) ? undefined : l.gsm || undefined,
+          content: isAccessory(l) || isStationery(l) ? undefined : l.content || undefined,
+          count: l.count || undefined,
           colorCode: l.colorCode || undefined,
           uom: l.uom,
           orderQty: String(l.orderQty),
@@ -209,6 +405,7 @@ export function PoDocumentForm() {
           // Blank means "as the document" - the server fills it from the header.
           containerNo: l.containerNo.trim() || undefined,
           remarks: l.remarks || undefined,
+          ...l.carry,
         })),
       });
       navigate(`/purchase-orders/documents/${doc.id}`);
@@ -227,7 +424,7 @@ export function PoDocumentForm() {
           <>
             <button type="button" className="btn" onClick={() => navigate('/purchase-orders')}>Cancel</button>
             <button type="button" className="btn btn-primary" disabled={busy || !ready} onClick={save}>
-              {busy ? 'Raising...' : `Raise PO (${lines.length} line${lines.length === 1 ? '' : 's'})`}
+              {busy ? 'Raising…' : `Raise PO (${lines.length} line${lines.length === 1 ? '' : 's'})`}
             </button>
           </>
         }
@@ -235,26 +432,30 @@ export function PoDocumentForm() {
       <Alert kind="error">{error}</Alert>
 
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Document</div>
         <div className="card-body">
           <div className="form-grid">
             <Field label="Vendor" required>
               <RecordSelect options={vendors ?? []} loading={vendors === null} getValue={(v) => v.id}
-                getLabel={(v) => `${v.vendorName}${v.vendorCode ? ` (${v.vendorCode})` : ''}`}
-                placeholder="Select vendor..." value={head.vendorId} onChange={setH('vendorId')} />
+                getLabel={fmtVendor}
+                placeholder="Select vendor…" value={head.vendorId} onChange={setHeadVendor} />
             </Field>
             <Field label="PO date"><TextInput type="date" value={head.poDate} onChange={setH('poDate')} /></Field>
             <Field label="For buyer order" hint="Default for every line; a line may name another.">
               <RecordSelect options={orders} getValue={(o) => o.id}
-                getLabel={(o) => (o.style?.styleNo ? `${o.orderNo} — ${o.style.styleNo}` : o.orderNo)}
-                placeholder="None (bulk)" value={head.orderId} onChange={setH('orderId')} />
+                getLabel={fmtOrderStyle}
+                placeholder="None (bulk)" value={head.orderId} onChange={setHeadOrder} />
             </Field>
             <Field label="Container No" hint="Default for every line; a line may name another.">
               <TextInput value={head.containerNo} maxLength={40} placeholder="e.g. MSKU7654321" onChange={setH('containerNo')} />
             </Field>
             <Field label="Deliver by"><TextInput type="date" value={head.deliveryDate} onChange={setH('deliveryDate')} /></Field>
             <Field label="Payment terms"><TextInput value={head.paymentTerms} maxLength={150} onChange={setH('paymentTerms')} /></Field>
-            <Field label="Remarks" className="span-2"><TextArea rows={2} value={head.headerRemarks} onChange={setH('headerRemarks')} /></Field>
+            <Field label="Delivery address" className="span-2">
+              <TextArea rows={2} value={head.address} maxLength={2000} onChange={setH('address')} />
+            </Field>
+            <CollapsibleField className="span-2">
+              <Field label="Remarks"><TextArea rows={2} value={head.headerRemarks} onChange={setH('headerRemarks')} /></Field>
+            </CollapsibleField>
           </div>
         </div>
       </div>
@@ -263,7 +464,7 @@ export function PoDocumentForm() {
         <div className="card-header">
           <span>Items</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            preview total ₹ {money(total)} - each line is checked against its requirement ceiling when you raise the PO
+            total ₹ {money(total)}
           </span>
         </div>
         <TableWrap>
@@ -281,31 +482,35 @@ export function PoDocumentForm() {
                   and back again. They are one fact - "this material, for that
                   order" - so they sit together.
                 */}
-                <th>#</th><th>Order</th><th>Item</th><th>Detail</th><th>Colour</th><th>UOM</th><th>Size</th>
+                <th>#</th><th>Order</th><th>Item (Item Master)</th><th>Detail</th><th>Color</th><th>UOM</th>
                 <th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th>
-                <th>Mode</th><th>Container</th><th>HSN</th><th />
+                <th>Mode</th>
               </tr>
             </thead>
             <tbody>
               {lines.map((l, i) => (
                 <tr key={l.key} className={badLine === i ? 'row-bad' : ''}>
-                  <td>{i + 1}</td>
+                  {/* Remove sits by the number, not past the far edge of a wide grid. */}
+                  <td style={{ whiteSpace: 'nowrap' }}>
+                    {i + 1}
+                    {lines.length > 1 && (
+                      <button type="button" className="btn btn-sm" style={{ marginLeft: 6 }}
+                        aria-label={`Remove line ${i + 1}`} title="Remove" onClick={() => removeLine(l.key)}>
+                        ✕
+                      </button>
+                    )}
+                  </td>
                   <td style={{ minWidth: 170 }}>
                     {/* The style is in the label, as on the single-PO form: the
                         office raises one PO per style, so "which style" is the
                         question being answered here and an order number on its
                         own does not answer it. */}
                     <RecordSelect options={orders} getValue={(o) => o.id} aria-label="Order"
-                      getLabel={(o) => (o.style?.styleNo ? `${o.orderNo} — ${o.style.styleNo}` : o.orderNo)}
+                      getLabel={fmtOrderStyle}
                       placeholder={head.orderId ? 'as document' : 'none'} value={l.orderId}
                       onChange={(e) => setLine(l.key, { orderId: e.target.value })} />
                   </td>
-                  <MaterialCells line={l} set={(p) => setLine(l.key, p)} />
-                  {/* Free text, as the vendor must read it: 18L, 20 cm, 12 x 16. */}
-                  <td style={{ minWidth: 110 }}>
-                    <TextInput value={l.size} placeholder="e.g. 20 cm" aria-label="Size"
-                      onChange={(e) => setLine(l.key, { size: e.target.value })} />
-                  </td>
+                  <MasterItemCells line={l} set={(p) => setLine(l.key, p)} items={masterItems} />
                   <NumCell label="Quantity" value={l.orderQty} onChange={(v) => setLine(l.key, { orderQty: v })} />
                   <NumCell label="Rate" value={l.rate} onChange={(v) => setLine(l.key, { rate: v })} />
                   <td className="num">{money((Number(l.orderQty) || 0) * (Number(l.rate) || 0))}</td>
@@ -314,29 +519,20 @@ export function PoDocumentForm() {
                       disabled={isStationery(l)} title={isStationery(l) ? 'Stationery is always bought in bulk' : undefined}
                       onChange={(e) => setLine(l.key, { orderMode: e.target.value })} />
                   </td>
-                  <td style={{ minWidth: 130 }}>
-                    <TextInput value={l.containerNo} maxLength={40} aria-label="Container"
-                      placeholder={head.containerNo ? 'as document' : 'none'}
-                      onChange={(e) => setLine(l.key, { containerNo: e.target.value })} />
-                  </td>
-                  <td><TextInput value={l.hsnCode} maxLength={8} style={{ maxWidth: 90 }} aria-label="HSN"
-                    onChange={(e) => setLine(l.key, { hsnCode: e.target.value })} /></td>
-                  <td className="actions">
-                    {lines.length > 1 && (
-                      <button type="button" className="btn btn-sm" onClick={() => setLines((ls) => ls.filter((x) => x.key !== l.key))}>
-                        Remove
-                      </button>
-                    )}
-                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         </TableWrap>
         <div className="card-body">
-          <button type="button" className="btn" onClick={() => setLines((ls) => [...ls, { ...blankPoLine(), orderMode: ls[ls.length - 1]?.orderMode ?? 'AS_PER_STYLE' }])}>
+          <button type="button" className="btn" onClick={addLine}>
             Add an item
           </button>
+          {materials.length > 0 && (
+            <button type="button" className="btn" style={{ marginLeft: 8 }} onClick={() => fillFromBom(materials, head.orderId)}>
+              Fill from BOM
+            </button>
+          )}
         </div>
       </div>
     </>
@@ -369,13 +565,95 @@ function Trail({ history }) {
       <div className="card-body">
         {history.map((h) => (
           <div key={h.id} style={{ fontSize: 13, marginBottom: 6 }}>
-            <span className="code">{h.documentNo}</span> · <strong>{String(h.action).toLowerCase()}</strong>
-            {h.actedByName ? ` by ${h.actedByName}` : ''} · {fmtDateTime(h.actedAt)}
+            <span className="code">{h.documentNo}</span>, <strong>{String(h.action).toLowerCase()}</strong>
+            {h.actedByName ? ` by ${h.actedByName}` : ''}, {fmtDateTime(h.actedAt)}
             {h.remarks && <span className="muted"> - {h.remarks}</span>}
           </div>
         ))}
       </div>
     </div>
+  );
+}
+
+/** "a delivery address" -> "delivery address", for a short "Needs ..." line. */
+const needLabel = (m) => m.label.replace(/^(an?|the) /, '');
+
+function AddressDialog({ initial, onCancel, onSave }) {
+  const [address, setAddress] = useState(initial ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function save() {
+    setBusy(true);
+    setError('');
+    try {
+      await onSave(address.trim());
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title="Delivery address" size="narrow" onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onCancel}>Cancel</button>
+          <button type="button" className="btn btn-primary" disabled={busy || address.trim().length < 3} onClick={save}>
+            {busy ? 'Saving…' : 'Save'}
+          </button>
+        </>
+      }>
+      <div className="modal-body">
+        <Alert kind="error">{error}</Alert>
+        <Field label="Delivery address" required>
+          <TextArea rows={3} maxLength={2000} value={address} autoFocus onChange={(e) => setAddress(e.target.value)} />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
+/** An approved line still waiting for goods - the only kind that can be closed short. */
+export const canCloseShort = (l) =>
+  l.approvalStatus === 'APPROVED' && !['COMPLETED', 'CANCELLED'].includes(l.status) && Number(l.orderQty) > Number(l.receivedQty);
+
+/** Closes a PO line whose remaining quantity the vendor will not supply. */
+export function CloseLineDialog({ line, onCancel, onDone }) {
+  const [reason, setReason] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const left = Number(line.orderQty) - Number(line.receivedQty);
+  async function go() {
+    setBusy(true);
+    setError('');
+    try {
+      const closed = await poApi.close(line.id, reason.trim());
+      onDone(closed);
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+  return (
+    <Modal title={`Close ${line.poId}`} size="narrow" onClose={onCancel}
+      footer={
+        <>
+          <button type="button" className="btn" onClick={onCancel} disabled={busy}>Cancel</button>
+          <button type="button" className="btn btn-danger" disabled={busy || reason.trim().length < 3} onClick={go}>
+            {busy ? 'Closing…' : 'Close PO line'}
+          </button>
+        </>
+      }>
+      <div className="modal-body">
+        <Alert kind="error">{error}</Alert>
+        <p style={{ marginTop: 0 }}>
+          {itemName(line)}: <strong>{qty(line.receivedQty)}</strong> of {qty(line.orderQty)} {line.uom} received,{' '}
+          <strong>{qty(left)} {line.uom}</strong> will not come.
+        </p>
+        <Field label="Reason" required>
+          <TextArea rows={3} value={reason} autoFocus onChange={(e) => setReason(e.target.value)} />
+        </Field>
+      </div>
+    </Modal>
   );
 }
 
@@ -406,6 +684,25 @@ export function PoDocumentDetail() {
   const [banner, setBanner] = useState(null);
   const [busy, setBusy] = useState(false);
   const [rejecting, setRejecting] = useState(false);
+  // The line being edited, loaded in full - the form needs what the line's
+  // own detail screen has, not the document's summary of it.
+  const [editing, setEditing] = useState(null);
+  const [editingAddress, setEditingAddress] = useState(false);
+  const [closing, setClosing] = useState(null);
+
+  async function editLine(lineId) {
+    setBanner(null);
+    try {
+      const po = await poApi.get(lineId);
+      if (!po.editable?.canEdit) {
+        setBanner({ kind: 'error', text: `${po.poId} can no longer be edited.` });
+        return;
+      }
+      setEditing(po);
+    } catch (e) {
+      setBanner({ kind: 'error', text: e.message });
+    }
+  }
 
   async function act(fn, text) {
     setBusy(true);
@@ -422,14 +719,21 @@ export function PoDocumentDetail() {
   }
 
   if (error) return <Alert kind="error">{error}</Alert>;
-  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading purchase order..." /></div></div>;
+  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading purchase order…" /></div></div>;
 
   const canDecide = can('PURCHASE_ORDER.APPROVE') && doc.pendingLines > 0;
+  const canEditLines = can('PURCHASE_ORDER.EDIT');
+  // Approval would refuse these; saying so here beats an error after the click.
+  const incomplete = doc.lines.filter((l) => l.missingForApproval?.length);
 
   return (
     <>
       <PageHeader
-        title={`Purchase order ${doc.poNo}`}
+        title={
+          <DocTitle no={doc.poNo}>
+            <DocStatus status={doc.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/purchase-orders')}>Back to list</button>
@@ -438,11 +742,12 @@ export function PoDocumentDetail() {
             )}
             {canDecide && (
               <>
-                <button type="button" className="btn btn-primary" disabled={busy}
+                <button type="button" className="btn btn-primary" disabled={busy || incomplete.length > 0}
+                  title={incomplete.length ? `Complete ${incomplete.map((l) => l.poId).join(', ')} first` : undefined}
                   onClick={() => act(() => poApi.approveDocument(doc.id, {}), 'Every pending line approved.')}>
                   Approve all ({doc.pendingLines})
                 </button>
-                <button type="button" className="btn btn-danger" disabled={busy} onClick={() => setRejecting(true)}>Reject all</button>
+                <button type="button" className="btn btn-danger-hover" disabled={busy} onClick={() => setRejecting(true)}>Reject all</button>
               </>
             )}
           </>
@@ -450,19 +755,32 @@ export function PoDocumentDetail() {
       />
       {banner && <Alert kind={banner.kind} onDismiss={() => setBanner(null)}>{banner.text}</Alert>}
 
+      <Figures>
+        <Figure label="Lines" value={doc.lineCount} />
+        <Figure label="Pending" value={doc.pendingLines} tone={doc.pendingLines > 0 ? 'warn' : undefined} />
+        <Figure label="Total" value={`₹ ${money(doc.totalAmount)}`} />
+        <Figure label="Deliver by" value={fmtDate(doc.deliveryDate)} />
+      </Figures>
+
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
-          <span>{doc.vendor?.vendorName} <DocStatus status={doc.status} /></span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>{doc.lineCount} line(s) · total ₹ {money(doc.totalAmount)}</span>
+          <span>{doc.vendor?.vendorName}</span>
         </div>
         <div className="card-body">
-          <div className="form-grid">
+          <div className="form-grid detail-grid">
             <Info label="PO date" value={fmtDate(doc.poDate)} />
             <Info label="Deliver by" value={fmtDate(doc.deliveryDate)} />
             <Info label="Payment terms" value={doc.paymentTerms} />
             <Info label="Buyer order" value={doc.order?.orderNo} />
             <Info label="Container No" value={doc.containerNo} />
-            <Info label="Address" value={doc.address} className="span-2" />
+            <div className="span-2">
+              <Info label="Delivery address" value={doc.address || doc.vendor?.address} />
+              {canEditLines && doc.pendingLines > 0 && (
+                <button type="button" className="btn btn-sm" style={{ marginTop: 4 }} onClick={() => setEditingAddress(true)}>
+                  {doc.address || doc.vendor?.address ? 'Change address' : 'Add address'}
+                </button>
+              )}
+            </div>
             {doc.remarks && <Info label="Remarks" value={doc.remarks} className="span-2" />}
           </div>
         </div>
@@ -473,30 +791,118 @@ export function PoDocumentDetail() {
           <table className="data">
             <thead>
               <tr>
-                <th>Line</th><th>Material</th><th>UOM</th><th className="num">Ordered</th><th className="num">Received</th>
+                <th>Line</th><th>Item</th><th>Color</th><th>UOM</th>
+                <th className="num">Ordered</th><th className="num">Received</th><th className="num">Pending</th>
                 <th className="num">Rate</th><th className="num">Amount</th><th>Order</th><th>Container</th><th>Approval</th><th>Status</th>
+                {canEditLines && <th />}
               </tr>
             </thead>
             <tbody>
               {doc.lines.map((l) => (
                 <tr key={l.id} className="clickable" onClick={() => navigate(`/purchase-orders/${l.id}`)}>
                   <td className="code">{l.poId}</td>
-                  <td>{describe(l)}</td>
+                  <td><strong>{itemName(l)}</strong></td>
+                  <td>{[l.colorCode, l.size ? `Size ${l.size}` : null].filter(Boolean).join(', ') || '-'}</td>
                   <td>{l.uom}</td>
                   <td className="num">{qty(l.orderQty)}</td>
-                  <td className="num">{qty(l.receivedQty)}</td>
+                  <td className="num">
+                    {qty(l.receivedQty)}
+                    {Number(l.receivedQty) > 0 && (
+                      <div className="faint">{Math.round(Number(l.receivedPct) * 100)}%</div>
+                    )}
+                  </td>
+                  <td className="num">
+                    {l.fullyReceived ? (
+                      Number(l.overReceivedQty) > 0 ? (
+                        <span className="badge badge-pending">+{qty(l.overReceivedQty)} over</span>
+                      ) : (
+                        <span className="badge badge-approved">received</span>
+                      )
+                    ) : (
+                      <strong>{qty(l.pendingQty)}</strong>
+                    )}
+                  </td>
                   <td className="num">{money(l.rate)}</td>
                   <td className="num">{money(l.amount)}</td>
                   <td className="code">{l.order?.orderNo ?? '-'}</td>
                   <td className="code">{l.containerNo ?? '-'}</td>
-                  <td><StatusBadge status={l.approvalStatus} /></td>
+                  <td>
+                    <StatusBadge status={l.approvalStatus} />
+                    {l.missingForApproval?.length > 0 && (
+                      <div style={{ color: 'var(--danger)', fontSize: 12, marginTop: 4 }}>
+                        Needs {l.missingForApproval.map(needLabel).join(', ')}
+                      </div>
+                    )}
+                  </td>
                   <td><StatusBadge status={l.status} /></td>
+                  {canEditLines && (
+                    <td className="actions">
+                      {l.approvalStatus === 'PENDING' && l.status !== 'CANCELLED' && (
+                        <button type="button" className="btn btn-sm"
+                          onClick={(e) => { e.stopPropagation(); editLine(l.id); }}>
+                          Edit
+                        </button>
+                      )}
+                      {canCloseShort(l) && (
+                        <button type="button" className="btn btn-sm"
+                          onClick={(e) => { e.stopPropagation(); setClosing(l); }}>
+                          Close
+                        </button>
+                      )}
+                    </td>
+                  )}
                 </tr>
               ))}
             </tbody>
           </table>
         </TableWrap>
       </div>
+
+      {/* What came in, receipt by receipt - the goods receipts behind each
+          line's Received figure. */}
+      <div className="card" style={{ marginTop: 16 }}>
+        <div className="card-header">
+          <span>Goods received against this PO</span>
+          {can('GRN.CREATE') && doc.lines.some((l) => l.approved && !l.fullyReceived && l.status !== 'CANCELLED') && (
+            <button type="button" className="btn btn-sm" onClick={() => navigate(`/grns/new-document?vendor=${doc.vendor?.id ?? doc.vendorId}`)}>
+              Receive goods
+            </button>
+          )}
+        </div>
+        {doc.lines.some((l) => l.receipts?.length) ? (
+          <TableWrap>
+            <table className="data">
+              <thead>
+                <tr>
+                  <th>GRN No</th><th>Date</th><th>Bill No</th><th>PO line</th><th>Item</th>
+                  <th className="num">Qty received</th><th />
+                </tr>
+              </thead>
+              <tbody>
+                {doc.lines.flatMap((l) =>
+                  (l.receipts ?? []).map((g) => (
+                    <tr key={g.id} className={`clickable ${g.reversed ? 'inactive' : ''}`} onClick={() => navigate(`/grns/${g.id}`)}>
+                      <td className="code">{g.grnNo}</td>
+                      <td className="nowrap">{fmtDate(g.grnDate)}</td>
+                      <td>{g.billNo}</td>
+                      <td className="code">{l.poId}</td>
+                      <td>
+                        <strong>{itemName(l)}</strong>
+                        {l.colorCode && <span className="faint">, {l.colorCode}</span>}
+                      </td>
+                      <td className="num">{qty(g.receivingQty)} {g.uom}</td>
+                      <td>{g.reversed ? <span className="badge badge-inactive">reversed</span> : ''}</td>
+                    </tr>
+                  )),
+                )}
+              </tbody>
+            </table>
+          </TableWrap>
+        ) : (
+          <div className="card-body faint">Nothing has been received against this purchase order yet.</div>
+        )}
+      </div>
+
       <Trail history={doc.history} />
 
       {rejecting && (
@@ -506,6 +912,41 @@ export function PoDocumentDetail() {
             act(() => poApi.rejectDocument(doc.id, reason), 'Every pending line rejected.');
           }} />
       )}
+      {closing && (
+        <CloseLineDialog
+          line={closing}
+          onCancel={() => setClosing(null)}
+          onDone={async (closed) => {
+            setClosing(null);
+            setBanner({ kind: 'success', text: `${closed.poId} closed - ${String(closed.status).toLowerCase()}.` });
+            await load();
+          }}
+        />
+      )}
+      {editingAddress && (
+        <AddressDialog
+          initial={doc.address || doc.vendor?.address}
+          onCancel={() => setEditingAddress(false)}
+          onSave={async (address) => {
+            setDoc(await poApi.setDocumentAddress(doc.id, address));
+            setEditingAddress(false);
+            setBanner({ kind: 'success', text: 'Delivery address saved on every pending line.' });
+          }}
+        />
+      )}
+      {editing && (
+        <Modal title={`Edit ${editing.poId}`} size="wide" onClose={() => setEditing(null)}>
+          <PurchaseOrderForm
+            purchaseOrder={editing}
+            onCancel={() => setEditing(null)}
+            onSaved={async () => {
+              setBanner({ kind: 'success', text: `${editing.poId} saved.` });
+              setEditing(null);
+              await load();
+            }}
+          />
+        </Modal>
+      )}
     </>
   );
 }
@@ -514,7 +955,7 @@ function Info({ label, value, className = '' }) {
   return (
     <div className={`field ${className}`}>
       <label>{label}</label>
-      <div style={{ paddingTop: 2 }}>{value || <span className="faint">-</span>}</div>
+      <div className="detail-value">{value || <span className="faint">-</span>}</div>
     </div>
   );
 }
@@ -525,7 +966,7 @@ export function PoDocumentPrint() {
   const navigate = useNavigate();
   const { doc: p, error } = useDoc(poApi.printDocument, id);
   if (error) return <Alert kind="error">{error}</Alert>;
-  if (!p) return <Spinner label="Preparing..." />;
+  if (!p) return <Spinner label="Preparing…" />;
 
   /*
     THE SAME SHEET THE SINGLE-ITEM PO PRINTS.
@@ -552,7 +993,7 @@ export function PoDocumentPrint() {
 // ===========================================================================
 
 const blankQuoteLine = () => ({
-  key: key(), item: '', subCategory: '', accessoriesItem: '', accessoryType: '', colorCode: '', uom: '', qty: '', rateQuoted: '', remarks: '',
+  key: key(), item: '', subCategory: '', accessoriesItem: '', colorCode: '', uom: '', qty: '', rateQuoted: '', remarks: '',
 });
 
 export function QuotationDocumentForm() {
@@ -583,11 +1024,10 @@ export function QuotationDocumentForm() {
           item: l.item,
           subCategory: isAccessory(l) ? undefined : l.subCategory || undefined,
           accessoriesItem: isAccessory(l) ? l.accessoriesItem || undefined : undefined,
-          accessoryType: isAccessory(l) ? l.accessoryType || undefined : undefined,
           uom: l.uom,
           qty: String(l.qty),
           rateQuoted: String(l.rateQuoted),
-          remarks: [l.colorCode && `Colour ${l.colorCode}`, l.remarks].filter(Boolean).join('; ') || undefined,
+          remarks: [l.colorCode && `Color ${l.colorCode}`, l.remarks].filter(Boolean).join('; ') || undefined,
         })),
       });
       navigate(`/quotations/documents/${doc.id}`);
@@ -606,28 +1046,29 @@ export function QuotationDocumentForm() {
           <>
             <button type="button" className="btn" onClick={() => navigate('/quotations')}>Cancel</button>
             <button type="button" className="btn btn-primary" disabled={busy || !ready} onClick={save}>
-              {busy ? 'Saving...' : `Record quote (${lines.length} item${lines.length === 1 ? '' : 's'})`}
+              {busy ? 'Saving…' : `Record quote (${lines.length} item${lines.length === 1 ? '' : 's'})`}
             </button>
           </>
         }
       />
       <Alert kind="error">{error}</Alert>
       <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Quote</div>
         <div className="card-body">
           <div className="form-grid">
             <Field label="Vendor" required>
-              <RecordSelect options={vendors ?? []} loading={vendors === null} getValue={(v) => v.id} getLabel={(v) => v.vendorName}
-                placeholder="Select vendor..." value={head.vendorId} onChange={setH('vendorId')} />
+              <RecordSelect options={vendors ?? []} loading={vendors === null} getValue={(v) => v.id} getLabel={fmtVendor}
+                placeholder="Select vendor…" value={head.vendorId} onChange={setH('vendorId')} />
             </Field>
             <Field label="Date"><TextInput type="date" value={head.quotationDate} onChange={setH('quotationDate')} /></Field>
             <Field label="For buyer order">
-              <RecordSelect options={orders} getValue={(o) => o.id} getLabel={(o) => o.orderNo} placeholder="None"
+              <RecordSelect options={orders} getValue={(o) => o.id} getLabel={fmtOrder} placeholder="None"
                 value={head.orderId} onChange={setH('orderId')} />
             </Field>
             <Field label="Vendor's ref no"><TextInput value={head.vendorRefNo} maxLength={60} onChange={setH('vendorRefNo')} /></Field>
             <Field label="Valid until"><TextInput type="date" value={head.validUntil} onChange={setH('validUntil')} /></Field>
-            <Field label="Remarks" className="span-2"><TextArea rows={2} value={head.remarks} onChange={setH('remarks')} /></Field>
+            <CollapsibleField className="span-2">
+              <Field label="Remarks"><TextArea rows={2} value={head.remarks} onChange={setH('remarks')} /></Field>
+            </CollapsibleField>
           </div>
         </div>
       </div>
@@ -636,7 +1077,7 @@ export function QuotationDocumentForm() {
         <TableWrap>
           <table className="data">
             <thead>
-              <tr><th>#</th><th>Item</th><th>Detail</th><th>Colour</th><th>UOM</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th><th /></tr>
+              <tr><th>#</th><th>Item</th><th>Detail</th><th>Color</th><th>UOM</th><th className="num">Qty</th><th className="num">Rate</th><th className="num">Amount</th><th /></tr>
             </thead>
             <tbody>
               {lines.map((l, i) => (
@@ -687,13 +1128,17 @@ export function QuotationDocumentDetail() {
   }
 
   if (error) return <Alert kind="error">{error}</Alert>;
-  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading quotation..." /></div></div>;
+  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading quotation…" /></div></div>;
   const canDecide = can('VENDOR_QUOTATION.APPROVE') && doc.pendingLines > 0;
 
   return (
     <>
       <PageHeader
-        title={`Quotation ${doc.quotationNo}`}
+        title={
+          <DocTitle no={doc.quotationNo}>
+            <DocStatus status={doc.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/quotations')}>Back to list</button>
@@ -703,24 +1148,25 @@ export function QuotationDocumentDetail() {
                   onClick={() => act(() => quotationsApi.approveDocument(doc.id, {}), 'Every pending item approved.')}>
                   Approve all ({doc.pendingLines})
                 </button>
-                <button type="button" className="btn btn-danger" disabled={busy} onClick={() => setRejecting(true)}>Reject all</button>
+                <button type="button" className="btn btn-danger-hover" disabled={busy} onClick={() => setRejecting(true)}>Reject all</button>
               </>
             )}
           </>
         }
       />
       {banner && <Alert kind={banner.kind} onDismiss={() => setBanner(null)}>{banner.text}</Alert>}
-      <p className="muted" style={{ marginTop: 0 }}>
-        Items are decided one by one from each line&apos;s own screen - approve the zipper, refuse the webbing -
-        or all at once here.
-      </p>
+      <Figures>
+        <Figure label="Items" value={doc.lineCount} />
+        <Figure label="Pending" value={doc.pendingLines} tone={doc.pendingLines > 0 ? 'warn' : undefined} />
+        <Figure label="Total" value={`₹ ${money(doc.totalAmount)}`} />
+        <Figure label="Valid until" value={fmtDate(doc.validUntil)} />
+      </Figures>
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
-          <span>{doc.vendor?.vendorName} <DocStatus status={doc.status} /></span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>{doc.lineCount} item(s) · ₹ {money(doc.totalAmount)}</span>
+          <span>{doc.vendor?.vendorName}</span>
         </div>
         <div className="card-body">
-          <div className="form-grid">
+          <div className="form-grid detail-grid">
             <Info label="Date" value={fmtDate(doc.quotationDate)} />
             <Info label="Vendor's ref" value={doc.vendorRefNo} />
             <Info label="Valid until" value={fmtDate(doc.validUntil)} />
@@ -767,26 +1213,57 @@ export function QuotationDocumentDetail() {
 //  GRN - one delivery, one bill, several PO lines
 // ===========================================================================
 
-const GRN_PURPOSES = [
-  { value: 'RAW_MATERIAL', label: 'Raw material' },
-  { value: 'ACCESSORIES', label: 'Accessories' },
-  { value: 'DYEING', label: 'Dyeing' },
-  { value: 'PRINTING', label: 'Printing' },
-  { value: 'JOB_WORK_RETURN', label: 'Job work return' },
-];
+const blankGrnLine = () => ({ key: key(), purchaseOrderId: '', receivingQty: '', inventoryRate: '', hsnCode: '', rolls: [] });
+const blankRoll = () => ({ key: key(), rollNo: '', qty: '', shade: '' });
 
-const blankGrnLine = () => ({ key: key(), purchaseOrderId: '', receivingQty: '', inventoryRate: '', rolls: [] });
-const blankRoll = () => ({ key: key(), rollNo: '', qty: '', shade: '', dyeLot: '' });
+/**
+ * The receipt figures for one line, as the server works them out - the same
+ * preview the posting judges by, so a line shown within tolerance is never
+ * refused for tolerance on save. Debounced: it follows the typing.
+ */
+function useLinePreview(line) {
+  const [preview, setPreview] = useState(null);
+  const { purchaseOrderId, receivingQty, inventoryRate } = line;
+  useEffect(() => {
+    if (!purchaseOrderId) {
+      setPreview(null);
+      return undefined;
+    }
+    let live = true;
+    const t = setTimeout(() => {
+      grnApi
+        .preview({
+          purchaseOrderId,
+          receivingQty: receivingQty === '' ? undefined : String(receivingQty),
+          inventoryRate: inventoryRate === '' ? null : String(inventoryRate),
+        })
+        .then((p) => live && setPreview(p))
+        .catch(() => live && setPreview(null));
+    }, 350);
+    return () => {
+      live = false;
+      clearTimeout(t);
+    };
+  }, [purchaseOrderId, receivingQty, inventoryRate]);
+  return preview;
+}
 
 export function GrnDocumentForm() {
   const navigate = useNavigate();
+  const [params] = useSearchParams();
+  // Opened from a gate pass: one GRN for every PO line the lorry brought.
+  const gatePassId = params.get('gatePass');
+  const [gatePass, setGatePass] = useState(null);
   const [vendors, setVendors] = useState(null);
   const [gstRates, setGstRates] = useState([]);
-  const [pos, setPos] = useState([]);
-  const [head, setHead] = useState({ vendorId: '', billNo: '', billDate: '', grnDate: today(), purpose: 'RAW_MATERIAL', gstRatePct: '', location: '', headerRemarks: '' });
+  const [pos, setPos] = useState(null);
+  // GRN date starts blank: the store keys the day the goods actually came in,
+  // which is often not the day the receipt is entered.
+  const [head, setHead] = useState({ vendorId: params.get('vendor') ?? '', billNo: '', billDate: '', invoiceNo: '', grnDate: '', gstRatePct: '', location: 'MAIN STORE', headerRemarks: '' });
   const [lines, setLines] = useState([blankGrnLine()]);
+  // Each line's server preview, by line key - reported up by the line itself.
+  const [previews, setPreviews] = useState({});
   const [acknowledge, setAcknowledge] = useState(false);
-  const [needsAck, setNeedsAck] = useState(false);
   const [error, setError] = useState('');
   const [badLine, setBadLine] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -795,21 +1272,61 @@ export function GrnDocumentForm() {
     vendorsApi.options().then(setVendors).catch(loadFailed(setVendors, 'vendors'));
     grnApi.gstRates().then(setGstRates).catch(loadFailed(setGstRates, 'GST rates'));
   }, []);
-  // Only this vendor's approved PO lines that are still expecting goods.
   useEffect(() => {
-    if (!head.vendorId) {
-      setPos([]);
-      return;
-    }
-    poApi.options({ vendorId: head.vendorId, approvedOnly: 'true', openOnly: 'true' }).then(setPos).catch(() => setPos([]));
+    if (!gatePassId) return;
+    gpApi
+      .get(gatePassId)
+      .then((gp) => {
+        setGatePass(gp);
+        const vendorId = gp.vendorId ?? gp.purchaseOrder?.vendor?.id ?? '';
+        if (vendorId) setHead((h) => ({ ...h, vendorId }));
+        const poLines = gp.lines.filter((l) => l.purchaseOrderId);
+        if (poLines.length) {
+          setLines(
+            poLines.map((l) => ({ ...blankGrnLine(), purchaseOrderId: l.purchaseOrderId, receivingQty: String(l.receivedQty ?? l.qty) })),
+          );
+        }
+      })
+      .catch((e) => setError(e.message));
+  }, [gatePassId]);
+  // Approved PO lines still expecting goods - this vendor's once one is
+  // chosen, everybody's before that, so a receipt can start from the PO.
+  useEffect(() => {
+    setPos(null);
+    poApi
+      .options({ ...(head.vendorId ? { vendorId: head.vendorId } : {}), approvedOnly: 'true', openOnly: 'true' })
+      .then(setPos)
+      .catch(loadFailed(setPos, 'pos'));
   }, [head.vendorId]);
 
-  const poById = useMemo(() => new Map(pos.map((p) => [p.id, p])), [pos]);
+  const poById = useMemo(() => new Map((pos ?? []).map((p) => [p.id, p])), [pos]);
   const setH = (k) => (e) => setHead((h) => ({ ...h, [k]: e.target.value }));
   const setLine = (k, patch) => setLines((ls) => ls.map((l) => (l.key === k ? { ...l, ...patch } : l)));
+  const setPreview = useCallback((k, p) => setPreviews((m) => (m[k] === p ? m : { ...m, [k]: p })), []);
   const rollTotal = (l) => l.rolls.reduce((a, r) => a + (Number(r.qty) || 0), 0);
   const rollsOk = (l) => l.rolls.length === 0 || Math.abs(rollTotal(l) - Number(l.receivingQty || 0)) < 0.00005;
-  const ready = head.vendorId && head.billNo.trim() && lines.every((l) => l.purchaseOrderId && Number(l.receivingQty) > 0 && rollsOk(l));
+
+  // An over-receipt is recorded, not refused - but never silently. The tick
+  // is asked for as soon as any line goes over, and asked again whenever the
+  // quantities move.
+  const breaches = lines
+    .map((l, i) => ({ i, l, p: previews[l.key] }))
+    .filter(({ l, p }) => p?.toleranceBreached && p.purchaseOrder.id === l.purchaseOrderId);
+  const qtySignature = lines.map((l) => `${l.purchaseOrderId}:${l.receivingQty}`).join('|');
+  useEffect(() => setAcknowledge(false), [qtySignature]);
+
+  const ready =
+    head.vendorId && head.billNo.trim() && head.grnDate &&
+    lines.every((l) => l.purchaseOrderId && Number(l.receivingQty) > 0 && rollsOk(l)) &&
+    (breaches.length === 0 || acknowledge);
+
+  function pickPo(lineKey, id) {
+    const po = poById.get(id);
+    // A PO picked before the vendor names the vendor. The rate and HSN start
+    // as the PO's and stay editable.
+    if (po && !head.vendorId) setHead((h) => ({ ...h, vendorId: po.vendor.id }));
+    setLine(lineKey, { purchaseOrderId: id, inventoryRate: '', hsnCode: po?.hsnCode ?? '', rolls: [] });
+  }
 
   async function save() {
     setBusy(true);
@@ -819,18 +1336,20 @@ export function GrnDocumentForm() {
       const doc = await grnApi.createDocument({
         billNo: head.billNo,
         billDate: head.billDate || null,
-        grnDate: head.grnDate || undefined,
-        purpose: head.purpose,
+        invoiceNo: head.invoiceNo.trim() || undefined,
+        grnDate: head.grnDate,
         gstRatePct: head.gstRatePct || undefined,
         location: head.location || undefined,
         headerRemarks: head.headerRemarks || undefined,
+        gatePassId: gatePassId || undefined,
         acknowledgeToleranceBreach: acknowledge || undefined,
         lines: lines.map((l) => ({
           purchaseOrderId: l.purchaseOrderId,
           receivingQty: String(l.receivingQty),
           inventoryRate: l.inventoryRate === '' ? null : String(l.inventoryRate),
+          hsnCode: l.hsnCode.trim() || null,
           rolls: l.rolls.length
-            ? l.rolls.map((r) => ({ rollNo: r.rollNo || null, qty: String(r.qty), shade: r.shade || undefined, dyeLot: r.dyeLot || undefined }))
+            ? l.rolls.map((r) => ({ rollNo: r.rollNo || null, qty: String(r.qty), shade: r.shade || undefined }))
             : undefined,
         })),
       });
@@ -838,7 +1357,6 @@ export function GrnDocumentForm() {
     } catch (e) {
       setError(e.message);
       setBadLine(lineOfError(e));
-      if (e?.details?.requiresAcknowledgement || e?.details?.details?.requiresAcknowledgement || /Confirm the over-receipt/i.test(e.message)) setNeedsAck(true);
       setBusy(false);
     }
   }
@@ -846,119 +1364,190 @@ export function GrnDocumentForm() {
   return (
     <>
       <PageHeader
-        title="Receive goods (multi-line GRN)"
+        title={gatePass ? `Receive goods on ${gatePass.gatePassNo}` : 'Post a goods receipt'}
         actions={
           <>
-            <button type="button" className="btn" onClick={() => navigate('/grns')}>Cancel</button>
+            <button type="button" className="btn" onClick={() => navigate(gatePassId ? `/gate-passes/${gatePassId}` : '/grns')}>Cancel</button>
             <button type="button" className="btn btn-primary" disabled={busy || !ready} onClick={save}>
-              {busy ? 'Posting...' : `Post receipt (${lines.length} line${lines.length === 1 ? '' : 's'})`}
+              {busy ? 'Posting…' : `Post receipt (${lines.length} item${lines.length === 1 ? '' : 's'})`}
             </button>
           </>
         }
       />
       <Alert kind="error">{error}</Alert>
-      {needsAck && (
-        <Alert kind="warning">
-          <label className="checkbox-row">
-            <input type="checkbox" checked={acknowledge} onChange={(e) => setAcknowledge(e.target.checked)} /> I confirm the
-            over-receipt shown above and want it recorded.
-          </label>
-        </Alert>
-      )}
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">Delivery</div>
         <div className="card-body">
           <div className="form-grid">
             <Field label="Vendor" required>
-              <RecordSelect options={vendors ?? []} loading={vendors === null} getValue={(v) => v.id} getLabel={(v) => v.vendorName}
-                placeholder="Select vendor..." value={head.vendorId}
-                onChange={(e) => { setHead((h) => ({ ...h, vendorId: e.target.value })); setLines([blankGrnLine()]); }} />
+              <RecordSelect options={vendors ?? []} loading={vendors === null} getValue={(v) => v.id} getLabel={fmtVendor}
+                placeholder="Select vendor…" value={head.vendorId}
+                onChange={(e) => { setHead((h) => ({ ...h, vendorId: e.target.value })); setLines([blankGrnLine()]); setPreviews({}); }} />
             </Field>
             <Field label="Bill / challan no" required><TextInput value={head.billNo} maxLength={60} onChange={setH('billNo')} /></Field>
             <Field label="Bill date"><TextInput type="date" value={head.billDate} onChange={setH('billDate')} /></Field>
-            <Field label="GRN date"><TextInput type="date" value={head.grnDate} max={today()} onChange={setH('grnDate')} /></Field>
-            <Field label="Purpose">
-              <EnumSelect options={GRN_PURPOSES} includeBlank={false} value={head.purpose} onChange={setH('purpose')} />
+            <Field label="Invoice no" hint="The vendor's tax invoice number, if different from the bill / challan no.">
+              <TextInput value={head.invoiceNo} maxLength={60} onChange={setH('invoiceNo')} />
             </Field>
-            <Field label="GST rate" hint="As charged on the bill.">
+            <Field label="GRN date" required><TextInput type="date" value={head.grnDate} max={today()} onChange={setH('grnDate')} /></Field>
+            <Field label="GST rate">
               <EnumSelect options={gstRates.map((r) => ({ value: r.value, label: r.label }))} placeholder="No GST / unregistered"
                 value={head.gstRatePct} onChange={setH('gstRatePct')} />
             </Field>
-            <Field label="Into location" hint="Defaults to the main store.">
+            <Field label="Into location">
               <MasterSelect listCode="StockLocation" value={head.location} currentValue={head.location} onChange={setH('location')} />
             </Field>
-            <Field label="Remarks" className="span-2"><TextArea rows={2} value={head.headerRemarks} onChange={setH('headerRemarks')} /></Field>
+            <CollapsibleField className="span-2">
+              <Field label="Remarks"><TextArea rows={2} value={head.headerRemarks} onChange={setH('headerRemarks')} /></Field>
+            </CollapsibleField>
           </div>
         </div>
       </div>
 
       {lines.map((l, i) => {
-        const po = poById.get(l.purchaseOrderId);
+        // A PO line is received once per receipt: the other lines' picks are not offered.
+        const taken = new Set(lines.filter((x) => x.key !== l.key).map((x) => x.purchaseOrderId));
         return (
-          <div className={`card ${badLine === i ? 'card-bad' : ''}`} key={l.key} style={{ marginBottom: 12 }}>
-            <div className="card-header">
-              <span>Line {i + 1}</span>
-              {lines.length > 1 && (
-                <button type="button" className="btn btn-sm" onClick={() => setLines((ls) => ls.filter((x) => x.key !== l.key))}>Remove</button>
-              )}
-            </div>
-            <div className="card-body">
-              <div className="form-grid">
-                <Field label="PO line" required className="span-2"
-                  hint={head.vendorId ? (pos.length ? undefined : 'This vendor has no approved PO still expecting goods.') : 'Pick the vendor first.'}>
-                  <RecordSelect options={pos} getValue={(p) => p.id}
-                    getLabel={(p) => `${p.poId} - ${describe(p)} - ${qty(Number(p.orderQty) - Number(p.receivedQty))} ${p.uom} pending`}
-                    placeholder="Select the PO line..." disabled={!head.vendorId} value={l.purchaseOrderId}
-                    onChange={(e) => setLine(l.key, { purchaseOrderId: e.target.value })} />
-                </Field>
-                <Field label={`Receiving qty${po ? ` (${po.uom})` : ''}`} required>
-                  <TextInput type="number" min="0" step="any" value={l.receivingQty} onChange={(e) => setLine(l.key, { receivingQty: e.target.value })} />
-                </Field>
-                <Field label="Inventory rate" hint={po ? `PO rate ${money(po.rate)} if left blank` : undefined}>
-                  <TextInput type="number" min="0" step="any" value={l.inventoryRate} onChange={(e) => setLine(l.key, { inventoryRate: e.target.value })} />
-                </Field>
-              </div>
-              {po && !isAccessory(po) && !isStationery(po) && (
-                <div style={{ marginTop: 8 }}>
-                  {l.rolls.length > 0 && (
-                    <TableWrap>
-                      <table className="data">
-                        <thead><tr><th>Roll no</th><th className="num">Qty</th><th>Shade</th><th>Dye lot</th><th /></tr></thead>
-                        <tbody>
-                          {l.rolls.map((r) => {
-                            const setR = (patch) => setLine(l.key, { rolls: l.rolls.map((x) => (x.key === r.key ? { ...x, ...patch } : x)) });
-                            return (
-                              <tr key={r.key}>
-                                <td><TextInput placeholder="auto" value={r.rollNo} onChange={(e) => setR({ rollNo: e.target.value })} /></td>
-                                <td><TextInput type="number" min="0" step="any" value={r.qty} onChange={(e) => setR({ qty: e.target.value })} /></td>
-                                <td><TextInput value={r.shade} maxLength={20} onChange={(e) => setR({ shade: e.target.value })} /></td>
-                                <td><TextInput value={r.dyeLot} maxLength={40} onChange={(e) => setR({ dyeLot: e.target.value })} /></td>
-                                <td className="actions">
-                                  <button type="button" className="btn btn-sm" onClick={() => setLine(l.key, { rolls: l.rolls.filter((x) => x.key !== r.key) })}>Remove</button>
-                                </td>
-                              </tr>
-                            );
-                          })}
-                        </tbody>
-                      </table>
-                    </TableWrap>
-                  )}
-                  {!rollsOk(l) && (
-                    <Alert kind="error">The rolls add up to {qty(rollTotal(l))}, but this line receives {qty(l.receivingQty || 0)}.</Alert>
-                  )}
-                  <button type="button" className="btn btn-sm" onClick={() => setLine(l.key, { rolls: [...l.rolls, blankRoll()] })}>
-                    {l.rolls.length ? 'Add a roll' : 'Enter rolls (otherwise one roll is created)'}
-                  </button>
-                </div>
-              )}
-            </div>
-          </div>
+          <GrnLineCard
+            key={l.key}
+            index={i}
+            line={l}
+            bad={badLine === i}
+            options={(pos ?? []).filter((p) => !taken.has(p.id))}
+            loading={pos === null}
+            showVendor={!head.vendorId}
+            po={poById.get(l.purchaseOrderId)}
+            canRemove={lines.length > 1}
+            onRemove={() => setLines((ls) => ls.filter((x) => x.key !== l.key))}
+            onPickPo={(id) => pickPo(l.key, id)}
+            setLine={(patch) => setLine(l.key, patch)}
+            onPreview={(p) => setPreview(l.key, p)}
+            rollsOk={rollsOk(l)}
+            rollTotal={rollTotal(l)}
+          />
         );
       })}
-      <button type="button" className="btn" disabled={!head.vendorId} onClick={() => setLines((ls) => [...ls, blankGrnLine()])}>
-        Add another PO line
+
+      {breaches.length > 0 && (
+        <Alert kind="warning">
+          <strong>Over tolerance</strong> on {breaches.map(({ i }) => `item ${i + 1}`).join(', ')}.
+          <label className="row" style={{ marginTop: 10, gap: 8, cursor: 'pointer' }}>
+            <input type="checkbox" checked={acknowledge} onChange={(e) => setAcknowledge(e.target.checked)} style={{ width: 18, height: 18 }} />
+            <span>I know this is over tolerance, and the goods are physically here.</span>
+          </label>
+        </Alert>
+      )}
+
+      <button type="button" className="btn" onClick={() => setLines((ls) => [...ls, blankGrnLine()])}>
+        Add another item
       </button>
     </>
+  );
+}
+
+/** One item of the receipt: its PO line, what came, and the server's check. */
+function GrnLineCard({ index, line: l, bad, options, loading, showVendor, po, canRemove, onRemove, onPickPo, setLine, onPreview, rollsOk, rollTotal }) {
+  const preview = useLinePreview(l);
+  useEffect(() => onPreview(preview), [preview]); // eslint-disable-line react-hooks/exhaustive-deps
+  const p = preview?.purchaseOrder.id === l.purchaseOrderId ? preview : null;
+  const uom = p?.purchaseOrder.uom ?? po?.uom;
+  const rollTracked = p ? p.isRollTracked : Boolean(po) && !isAccessory(po) && !isStationery(po);
+  return (
+    <div className={`card ${bad ? 'card-bad' : ''}`} style={{ marginBottom: 12 }}>
+      <div className="card-header">
+        <span>Item {index + 1}</span>
+        {canRemove && <button type="button" className="btn btn-sm" onClick={onRemove}>Remove</button>}
+      </div>
+      <div className="card-body">
+        <div className="form-grid">
+          <Field label="PO line" required className="span-2">
+            <RecordSelect options={options} loading={loading} getValue={(x) => x.id}
+              getLabel={(x) => `${x.poId}${showVendor ? ` - ${x.vendor.vendorName}` : ''} - ${describe(x)} - ${qty(x.pendingQty)} ${x.uom} pending`}
+              placeholder="Select the PO line…" value={l.purchaseOrderId}
+              onChange={(e) => onPickPo(e.target.value)} />
+          </Field>
+          <Field label={`Receiving qty${uom ? ` (${uom})` : ''}`} required
+            hint={p ? `PO ${qty(p.purchaseOrder.orderQty)}, received ${qty(p.purchaseOrder.receivedQty)}` : undefined}>
+            <TextInput type="number" min="0" step="any" value={l.receivingQty} onChange={(e) => setLine({ receivingQty: e.target.value })} />
+          </Field>
+          <Field label="Inventory rate">
+            <TextInput type="number" min="0" step="any" value={l.inventoryRate}
+              placeholder={po ? String(Number(po.rate)) : undefined}
+              onChange={(e) => setLine({ inventoryRate: e.target.value })} />
+          </Field>
+          <Field label="HSN code"><TextInput value={l.hsnCode} maxLength={20} onChange={(e) => setLine({ hsnCode: e.target.value })} /></Field>
+          {p && (
+            <Field
+              label="Item (Item Master)"
+              error={p.item.exists ? undefined : 'Not in the Item Master - add it there before receiving.'}
+            >
+              {p.item.exists ? (
+                <span>
+                  <strong>{p.item.itemCode}</strong> · {p.item.description}
+                  {p.item.balances.length > 0 && (
+                    <span className="faint">, on hand {p.item.balances.map((b) => `${qty(b.qty)} at ${b.location}`).join(', ')}</span>
+                  )}
+                </span>
+              ) : (
+                <span>
+                  {p.item.description} · <Link to="/masters/items">Item Master</Link>
+                </span>
+              )}
+            </Field>
+          )}
+        </div>
+
+        {p?.toleranceBreached && (
+          <Alert kind="warning">
+            Takes {p.purchaseOrder.poId} to {qty(p.cumulativeReceived)} against {qty(p.orderQty)} - {p.cumulativeVariationPctDisplay}% over,
+            where {p.tolerancePct}% is allowed.
+          </Alert>
+        )}
+
+        {rollTracked && (
+          <div style={{ marginTop: 8 }}>
+            {l.rolls.length > 0 && (
+              <TableWrap>
+                <table className="data">
+                  <thead><tr><th>Roll no</th><th className="num">Qty</th><th>Shade</th><th /></tr></thead>
+                  <tbody>
+                    {l.rolls.map((r) => {
+                      const setR = (patch) => setLine({ rolls: l.rolls.map((x) => (x.key === r.key ? { ...x, ...patch } : x)) });
+                      return (
+                        <tr key={r.key}>
+                          <td><TextInput placeholder="auto" value={r.rollNo} onChange={(e) => setR({ rollNo: e.target.value })} /></td>
+                          <td><TextInput type="number" min="0" step="any" value={r.qty} onChange={(e) => setR({ qty: e.target.value })} /></td>
+                          <td style={{ minWidth: 160 }}><MasterSelect listCode="ColorCode" aria-label="Shade" value={r.shade} currentValue={r.shade} onChange={(e) => setR({ shade: e.target.value })} /></td>
+                          <td className="actions">
+                            <button type="button" className="btn btn-sm" onClick={() => setLine({ rolls: l.rolls.filter((x) => x.key !== r.key) })}>Remove</button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </TableWrap>
+            )}
+            {!rollsOk && (
+              <Alert kind="error">The rolls add up to {qty(rollTotal)}, but this item receives {qty(l.receivingQty || 0)}.</Alert>
+            )}
+            <span className="row" style={{ gap: 8 }}>
+              <button type="button" className="btn btn-sm" onClick={() => setLine({ rolls: [...l.rolls, blankRoll()] })}>
+                {l.rolls.length ? 'Add a roll' : 'Enter rolls'}
+              </button>
+              <RollImport
+                onRolls={(rows) =>
+                  setLine({
+                    rolls: [...l.rolls.filter((r) => r.rollNo || r.qty), ...rows.map((r) => ({ ...blankRoll(), ...r }))],
+                    ...(l.receivingQty === '' ? { receivingQty: rollsTotal(rows) } : {}),
+                  })
+                }
+              />
+            </span>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -967,23 +1556,29 @@ export function GrnDocumentDetail() {
   const navigate = useNavigate();
   const { doc, error } = useDoc(grnApi.getDocument, id);
   if (error) return <Alert kind="error">{error}</Alert>;
-  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading receipt..." /></div></div>;
+  if (!doc) return <div className="card"><div className="loading-row"><Spinner label="Loading receipt…" /></div></div>;
   return (
     <>
       <PageHeader
-        title={`GRN ${doc.grnNo}`}
+        title={<DocTitle no={doc.grnNo} />}
         actions={<button type="button" className="btn" onClick={() => navigate('/grns')}>Back to list</button>}
       />
+      <Figures>
+        <Figure label="Lines" value={doc.lineCount} />
+        <Figure label="Rolls" value={doc.rollCount} />
+        <Figure label="Goods value" value={`₹ ${money(doc.totalAmount)}`} />
+        <Figure label="Invoice total" value={doc.invoiceTotal ? `₹ ${money(doc.invoiceTotal)}` : null} />
+      </Figures>
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
-          <span>{doc.vendor?.vendorName} · bill {doc.billNo}</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            {doc.lineCount} line(s) · {doc.rollCount} roll(s) · ₹ {money(doc.totalAmount)}
-            {doc.invoiceTotal ? ` · invoice ₹ ${money(doc.invoiceTotal)}` : ''}
+          <span>
+            {doc.vendor?.vendorName}
+            {doc.billNo && <span className="faint" style={{ fontWeight: 400 }}> · bill {doc.billNo}</span>}
+            {doc.invoiceNo && <span className="faint" style={{ fontWeight: 400 }}> · invoice {doc.invoiceNo}</span>}
           </span>
         </div>
         <div className="card-body">
-          <div className="form-grid">
+          <div className="form-grid detail-grid">
             <Info label="GRN date" value={fmtDate(doc.grnDate)} />
             <Info label="Bill date" value={fmtDate(doc.billDate)} />
             <Info label="Location" value={doc.location} />
@@ -1005,7 +1600,7 @@ export function GrnDocumentDetail() {
                   <td className="code">
                     <Link to={`/purchase-orders/${l.purchaseOrder?.id}`} onClick={(e) => e.stopPropagation()}>{l.purchaseOrder?.poId}</Link>
                   </td>
-                  <td>{[l.item, l.purchaseOrder?.subCategory, l.purchaseOrder?.accessoriesItem, l.purchaseOrder?.accessoryType, l.purchaseOrder?.colorCode].filter(Boolean).join(' · ')}</td>
+                  <td>{[l.item, l.purchaseOrder?.subCategory, l.purchaseOrder?.accessoriesItem, l.purchaseOrder?.colorCode].filter(Boolean).join(', ')}</td>
                   <td className="num">{qty(l.receivingQty)} {l.uom}</td>
                   <td className="num">{money(l.inventoryRate)}</td>
                   <td className="num">{money(l.amount)}</td>
@@ -1029,9 +1624,9 @@ export function PartOfDocument({ header, to, label }) {
   const count = header?._count?.lines ?? 1;
   if (!header || count <= 1) return null;
   return (
-    <Alert kind="info">
-      This is one line of {label} <Link to={to}><strong>{header.poNo ?? header.quotationNo ?? header.grnNo}</strong></Link>{' '}
-      ({count} lines). <Link to={to}>Open the whole document</Link>.
-    </Alert>
+    // Just the way back to the whole document - no sentence about it.
+    <Link className="doc-parent" to={to} title={`Open the whole ${label}`}>
+      ‹ {header.poNo ?? header.quotationNo ?? header.grnNo} · {count} lines
+    </Link>
   );
 }

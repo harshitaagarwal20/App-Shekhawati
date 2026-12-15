@@ -17,6 +17,7 @@ import { useResourceList } from '../../hooks/useResourceList.js';
 import { cuttingIssues as ciApi, orders as ordersApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   EmptyState,
   EnumSelect,
   Field,
@@ -26,8 +27,10 @@ import {
   RecordSelect,
   SortableTh,
   Spinner,
+  StatusBadge,
   TextArea,
   TextInput,
+  ClearFilters,
 } from '../../components/ui.jsx';
 import { CheckList } from '../../components/mobile.jsx';
 import {
@@ -35,11 +38,12 @@ import {
   StateBadge,
   WorkflowTrail,
 } from '../../components/workflow.jsx';
-import { Detail, DetailGrid, TraceChain } from '../shared/Detail.jsx';
-import { fmtDate, fmtDateTime, fmtNum } from '../../utils/format.js';
+import { Detail, DetailSection, DetailSections, DocTitle, Figure, Figures, TraceChain } from '../shared/Detail.jsx';
+import { fmtDate, fmtDateTime, fmtNum, fmtOrder } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 import { ExportButton } from '../../components/dataTransfer.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
+import DateRangeFilter from '../../components/DateRangeFilter.jsx';
 
 const STATUS_OPTIONS = [
   { value: 'PENDING', label: 'Pending' },
@@ -62,7 +66,8 @@ export function CuttingIssueList() {
     initialFilters: {
       status: '',
       orderId: '',
-      isLocked: '',
+      dateFrom: '',
+      dateTo: '',
     },
   });
 
@@ -106,7 +111,7 @@ export function CuttingIssueList() {
               <TextInput
                 id="ci-search"
                 type="search"
-                placeholder="Search challan no, unit, container, remarks..."
+                placeholder="Search challan no, unit, container, remarks…"
                 value={list.search}
                 onChange={(e) => list.setSearch(e.target.value)}
               />
@@ -117,12 +122,13 @@ export function CuttingIssueList() {
             <RecordSelect
               id="ci-f-order"
               options={orderOptions}
-              getLabel={(o) => o.orderNo}
+              getLabel={fmtOrder}
               placeholder="All orders"
               value={list.filters.orderId ?? ''}
               onChange={(e) => list.setFilter('orderId', e.target.value)}
             />
           </Field>
+          <DateRangeFilter filters={list.filters} setFilter={list.setFilter} />
 
           <Field label="Status" htmlFor="ci-f-status">
             <EnumSelect
@@ -134,19 +140,7 @@ export function CuttingIssueList() {
             />
           </Field>
 
-          <div className="field">
-            <label htmlFor="ci-f-locked">Record</label>
-            <EnumSelect
-              id="ci-f-locked"
-              options={[
-                { value: 'false', label: 'Drafts' },
-                { value: 'true', label: 'Posted' },
-              ]}
-              placeholder="All"
-              value={list.filters.isLocked ?? ''}
-              onChange={(e) => list.setFilter('isLocked', e.target.value)}
-            />
-          </div>
+          <ClearFilters list={list} />
         </div>
 
         <TableWrap>
@@ -169,7 +163,7 @@ export function CuttingIssueList() {
               {list.loading && (
                 <tr>
                   <td colSpan={10} className="loading-row">
-                    <Spinner label="Loading challans..." />
+                    <Spinner label="Loading challans…" />
                   </td>
                 </tr>
               )}
@@ -210,6 +204,11 @@ export function CuttingIssueList() {
                     <td>
                       <StateBadge state={c.workflowState} />
                       {c.posted && <div className="faint">locked</div>}
+                      {c.ironingReceiptStatus && c.ironingReceiptStatus !== 'NOT_RECEIVED' && (
+                        <div className="faint">
+                          {c.ironingReceiptStatus === 'CLOSED' ? 'Closed' : 'Partially received'} at ironing
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -218,7 +217,7 @@ export function CuttingIssueList() {
             {totals && !list.loading && list.rows.length > 0 && (
               <tfoot>
                 <tr>
-                  <td colSpan={8} className="faint">
+                  <td colSpan={6} className="faint">
                     Totals for the filtered set
                   </td>
                   <td className="num">
@@ -283,7 +282,7 @@ export function CuttingIssueDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading challan..." />
+          <Spinner label="Loading challan…" />
         </div>
       </div>
     );
@@ -291,11 +290,20 @@ export function CuttingIssueDetail() {
   if (!c) return <Alert kind="error">{banner?.text ?? 'Cutting issue not found'}</Alert>;
 
   const { traceability, editable, workflow, excessApproval } = c;
+  // Cutting goes to stitching in pieces; only a challan drafted before the
+  // fabric moved to the Cut Pieces Receipt carries fabric figures.
+  const carriesFabric = Number(c.issuedQty) > 0;
 
   return (
     <>
       <PageHeader
-        title={`Cutting Challan ${c.challanNo}`}
+        title={
+          <DocTitle
+            no={c.challanNo}
+            badge={c.status === 'CANCELLED' ? 'Cancelled' : c.posted ? 'Posted' : 'Draft'}
+            badgeKind={c.status === 'CANCELLED' ? 'rejected' : c.posted ? 'approved' : 'pending'}
+          />
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/cutting-issues')}>
@@ -330,18 +338,11 @@ export function CuttingIssueDetail() {
         </Alert>
       )}
 
-      {!c.posted && c.status !== 'CANCELLED' && (
-        <Alert kind="warning">
-          This challan is a <strong>draft</strong>. No cloth has been cut against it, and nothing
-          has been issued to the unit. Posting runs all ten checks again and locks it permanently.
-        </Alert>
-      )}
-
       {/* The whole pipeline, in one line. */}
       <TraceChain
-        title="The whole chain"
+        title="Traceability"
         chain={traceability.chain}
-        complete={Boolean(traceability.approvalNo && traceability.fabricIssueNo)}
+        complete={Boolean(traceability.orderNo && (traceability.fabricIssueNo || !carriesFabric))}
         links={[
           traceability.orderNo && {
             label: 'Buyer Order',
@@ -368,7 +369,7 @@ export function CuttingIssueDetail() {
       {/* An authorised over-cut carries its authority on the record. */}
       {excessApproval && (
         <ExcessPanel
-          title="Excess over the approved plan — authorised"
+          title="Excess over the approved plan, authorised"
           excess={{
             baseQty: excessApproval.baseQty,
             permittedPct: excessApproval.permittedPct,
@@ -387,57 +388,86 @@ export function CuttingIssueDetail() {
         />
       )}
 
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Challan</div>
-        <div className="card-body">
-          <DetailGrid>
-            <Detail label="Challan No" value={c.challanNo} mono />
-            <Detail label="Date" value={fmtDate(c.issueDate)} />
-            <Detail label="Order No" value={c.order?.orderNo} mono />
-            <Detail label="Buyer" value={c.order?.buyer?.buyerName} />
-            <Detail label="Style No" value={c.style?.styleNo} mono />
-            <Detail label="Style" value={c.style?.styleDescription} />
-            <Detail label="Firm / unit" value={c.firmName} />
-            <Detail label="Good pieces given to stitching" value={fmtNum(c.cuttingPcsIssued)} />
-            <Detail label="Cut pieces damaged / rejected" value={fmtNum(c.cuttingPcsDamaged)} />
-            <Detail label="Fabric consumed" value={fmtNum(c.consumedQty, { decimals: 2 })} />
-            <Detail label="Fabric wastage" value={fmtNum(c.wastageQty, { decimals: 2 })} />
-            <Detail label="Fabric damaged" value={fmtNum(c.fabricDamageQty, { decimals: 2 })} />
-            <Detail label="Fabric remainder returned" value={fmtNum(c.remainderQty, { decimals: 2 })} />
-            <Detail label="Remnants kept" value={fmtNum(c.remnantQty, { decimals: 2 })} />
-            {c.panelsIssued != null && (
-              <Detail label="Panels" value={fmtNum(c.panelsIssued)} sub={`${c.panelsPerBag} per bag, from the style`} />
-            )}
-            {c.plannedConsumptionQty != null && (
-              <Detail
-                label="Planned vs actual fabric"
-                value={`${fmtNum(c.plannedConsumptionQty, { decimals: 2 })} / ${fmtNum(c.actualConsumptionQty, { decimals: 2 })}`}
-                sub={`${fmtNum(c.stdConsumptionPerPc, { decimals: 4 })} per piece`}
-              />
-            )}
-            {c.cuttingEfficiency != null && (
-              <Detail
-                label="Cutting efficiency"
-                value={`${(Number(c.cuttingEfficiency) * 100).toFixed(1)}%`}
-                sub={Number(c.cuttingEfficiency) < 1 ? 'Used more cloth than the style allows' : 'Within the style standard'}
-              />
-            )}
-            <Detail label="Container No" value={c.containerNo} />
-            <Detail label="Plan" value={c.planning?.planNo} mono />
+      <Figures>
+        <Figure label="Pieces to stitching" value={fmtNum(c.cuttingPcsIssued)} unit="pcs" />
+        <Figure
+          label="Pieces damaged"
+          value={fmtNum(c.cuttingPcsDamaged)}
+          unit="pcs"
+          tone={Number(c.cuttingPcsDamaged) > 0 ? 'warn' : undefined}
+        />
+        {carriesFabric && <Figure label="Fabric consumed" value={fmtNum(c.consumedQty, { decimals: 2 })} />}
+        {carriesFabric && <Figure label="Fabric wastage" value={fmtNum(c.wastageQty, { decimals: 2 })} />}
+        {carriesFabric && c.cuttingEfficiency != null && (
+          <Figure
+            label="Cutting efficiency"
+            value={`${(Number(c.cuttingEfficiency) * 100).toFixed(1)}%`}
+            tone={Number(c.cuttingEfficiency) < 1 ? 'bad' : undefined}
+          />
+        )}
+      </Figures>
+
+      <DetailSections>
+        <DetailSection title="Challan">
+          <Detail label="Date" value={fmtDate(c.issueDate)} />
+          <Detail label="Order No" value={c.order?.orderNo} mono />
+          <Detail label="Buyer" value={c.order?.buyer?.buyerName} />
+          <Detail label="Style No" value={c.style?.styleNo} mono sub={c.style?.styleDescription} />
+          <Detail label="Firm / unit" value={c.firmName} />
+          <Detail label="Container No" value={c.containerNo} />
+          {c.accessories?.length > 0 && (
+            <Detail
+              label="Accessories sent"
+              className="span-2"
+              value={c.accessories
+                .map((a) => `${a.item}${a.description ? ` (${a.description})` : ''}: ${fmtNum(a.qty)} ${a.uom}`)
+                .join(', ')}
+            />
+          )}
+          {!carriesFabric && <Detail label="Plan" value={c.planning?.planNo} mono />}
+          {!carriesFabric && (
             <Detail
               label="Plan approval"
               value={c.planApproval ? `${c.planApproval.approvalNo} (v${c.planApproval.round})` : null}
               sub={c.planApproval?.approvedByName}
               mono
             />
-            <Detail label="Fabric issue" value={c.fabricIssue?.issueNo} mono />
-            <Detail label="Roll" value={c.fabricIssue?.roll?.rollNo} mono />
-            <Detail label="Posted by" value={c.postedByName} />
-            <Detail label="Posted at" value={c.postedAt ? fmtDateTime(c.postedAt) : null} />
-            {c.remarks && <Detail label="Remarks" value={c.remarks} className="span-2" />}
-          </DetailGrid>
-        </div>
-      </div>
+          )}
+          {c.postedAt && (
+            <Detail
+              label="At ironing"
+              value={<StatusBadge status={c.ironingReceiptStatus ?? 'NOT_RECEIVED'} />}
+              sub={`${fmtNum(c.pcsReceivedAtIroning ?? 0)} of ${fmtNum(c.cuttingPcsIssued)} pcs`}
+            />
+          )}
+          <Detail label="Posted by" value={c.postedByName} sub={c.postedAt ? fmtDateTime(c.postedAt) : undefined} />
+          {c.remarks && <Detail label="Remarks" value={c.remarks} className="span-2" />}
+        </DetailSection>
+        {carriesFabric && <DetailSection title="Fabric">
+          <Detail label="Damaged" value={fmtNum(c.fabricDamageQty, { decimals: 2 })} />
+          <Detail label="Remainder returned" value={fmtNum(c.remainderQty, { decimals: 2 })} />
+          <Detail label="Remnants kept" value={fmtNum(c.remnantQty, { decimals: 2 })} />
+          {c.panelsIssued != null && (
+            <Detail label="Panels" value={fmtNum(c.panelsIssued)} sub={`${c.panelsPerBag} per bag`} />
+          )}
+          {c.plannedConsumptionQty != null && (
+            <Detail
+              label="Planned / actual"
+              value={`${fmtNum(c.plannedConsumptionQty, { decimals: 2 })} / ${fmtNum(c.actualConsumptionQty, { decimals: 2 })}`}
+              sub={`${fmtNum(c.stdConsumptionPerPc, { decimals: 4 })} per piece`}
+            />
+          )}
+          <Detail label="Plan" value={c.planning?.planNo} mono />
+          <Detail
+            label="Plan approval"
+            value={c.planApproval ? `${c.planApproval.approvalNo} (v${c.planApproval.round})` : null}
+            sub={c.planApproval?.approvedByName}
+            mono
+          />
+          <Detail label={c.fabricIssues?.length > 1 ? 'Fabric issues' : 'Fabric issue'} value={c.traceability?.fabricIssueNo} mono />
+          <Detail label={c.fabricIssues?.length > 1 ? 'Rolls' : 'Roll'} value={c.traceability?.rollNo} mono />
+        </DetailSection>}
+      </DetailSections>
 
       <WorkflowTrail history={workflow?.history ?? []} />
 
@@ -486,7 +516,7 @@ function PostDialog({ challan, onCancel, onDone }) {
         orderId: challan.order?.id,
         planningId: challan.planning?.id ?? null,
         planApprovalId: challan.planApproval?.id ?? null,
-        fabricIssueId: challan.fabricIssue?.id ?? null,
+        fabricIssueIds: (challan.fabricIssues ?? []).map((f) => f.id),
         containerNo: challan.containerNo ?? null,
         firmName: challan.firmName,
         unitWiseCuttingPcsToBeIssued: String(challan.unitWiseCuttingPcsToBeIssued),
@@ -524,7 +554,7 @@ function PostDialog({ challan, onCancel, onDone }) {
             onClick={go}
             disabled={busy || !verification?.canPost}
           >
-            {busy ? 'Posting...' : 'Post the challan'}
+            {busy ? 'Posting…' : 'Post the challan'}
           </button>
         </>
       }
@@ -537,20 +567,22 @@ function PostDialog({ challan, onCancel, onDone }) {
           {challan.order?.orderNo}.
         </p>
 
-        {!verification && <Spinner label="Running the ten checks..." />}
+        {!verification && <Spinner label="Running the ten checks…" />}
         {verification && <CheckList checks={verification.verification} title="The ten checks" />}
 
         {verification?.excess && !verification.excess.within && (
           <ExcessPanel excess={verification.excess} title="Excess over the approved plan" />
         )}
 
-        <Field label="Remarks">
-          <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-        </Field>
+        <CollapsibleField>
+          <Field label="Remarks">
+            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+          </Field>
+        </CollapsibleField>
 
         <Alert kind="warning">
           <strong>This cannot be undone.</strong> Cloth gets cut and issued to the unit. There is no
-          module downstream of this one to correct it — the challan locks permanently.
+          module downstream of this one to correct it. The challan locks permanently.
         </Alert>
       </div>
     </Modal>
@@ -590,16 +622,13 @@ function CancelDialog({ challan, onCancel, onDone }) {
             onClick={go}
             disabled={busy || reason.trim().length < 3}
           >
-            {busy ? 'Working...' : 'Cancel the challan'}
+            {busy ? 'Working…' : 'Cancel the challan'}
           </button>
         </>
       }
     >
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
-        <p style={{ marginTop: 0 }}>
-          This challan is still a draft — nothing has been cut against it.
-        </p>
         <Field label="Reason" required>
           <TextArea rows={3} value={reason} onChange={(e) => setReason(e.target.value)} />
         </Field>

@@ -114,6 +114,13 @@ export function focusFirstError(form, fields) {
   const name = fields?.[0];
   if (!name) return;
 
+  // A field in a folded section cannot take focus, so unfold it first.
+  const target =
+    document.getElementById(name) ?? document.querySelector(`[name="${CSS.escape(name)}"]`);
+  for (let d = target?.closest('details'); d; d = d.parentElement?.closest('details')) {
+    d.open = true;
+  }
+
   try {
     form.setFocus(name);
   } catch {
@@ -143,7 +150,7 @@ export function useSubmit(form, action, { onDone } = {}) {
   // in useCallback hides its dependencies from the linter and buys nothing, as
   // RHF already guards against re-entrant submits and `busy` disables the
   // button. The real double-submission guard is `busy`, below and on the button.
-  const run = async (values) => {
+  const run = async (values, event) => {
     if (busy) return; // belt as well as braces
     setBusy(true);
     setBanner('');
@@ -159,6 +166,10 @@ export function useSubmit(form, action, { onDone } = {}) {
       // The refusal names a field: take the user to it rather than leaving
       // them to find the red box in a form they cannot see the top of.
       focusFirstError(form, fields);
+      // It names none: the only place to send them is up, to the reason itself.
+      if (!fields?.length) {
+        event?.target?.closest?.('.modal > .modal-body')?.scrollTo({ top: 0, behavior: 'smooth' });
+      }
       setBusy(false);
     }
   };
@@ -172,8 +183,10 @@ export function useSubmit(form, action, { onDone } = {}) {
    * cursor moving somewhere off-screen is not something you notice. The banner
    * gives the press an outcome; the field itself still carries the detail.
    */
-  const onInvalid = () => {
+  const onInvalid = (errors) => {
     setBanner('Some entries need checking. The fields with a problem are marked below.');
+    // RHF's own focus cannot reach a field inside a folded section.
+    focusFirstError(form, Object.keys(errors));
   };
 
   const submit = form.handleSubmit(run, onInvalid);
@@ -372,7 +385,7 @@ export function RHFEnumSelect({
   options,
   required,
   hint,
-  placeholder = 'Select...',
+  placeholder = 'Select…',
   includeBlank = true,
   className = '',
   ...props
@@ -408,12 +421,13 @@ export function FormShell({
   onDismissBanner,
   busy,
   submitLabel = 'Save',
-  busyLabel = 'Saving...',
+  busyLabel = 'Saving…',
   onCancel,
   cancelLabel = 'Cancel',
   disabled,
   children,
   footerNote,
+  extraActions,
 }) {
   return (
     <form onSubmit={onSubmit} noValidate>
@@ -428,6 +442,7 @@ export function FormShell({
 
       <div className="modal-footer">
         {footerNote && <div className="faint form-footer-note">{footerNote}</div>}
+        {extraActions}
         {onCancel && (
           <button type="button" className="btn" onClick={onCancel} disabled={busy}>
             {cancelLabel}
@@ -456,22 +471,5 @@ export function FieldGroup({ title, hint, children }) {
       </div>
       {children}
     </>
-  );
-}
-
-/**
- * A read-only value that came from the server already calculated.
- *
- * Deliberately not an input: there is nothing here for a user to type, because
- * there is nothing here the server would accept. Used for amounts, variations,
- * permitted quantities and every other derived figure.
- */
-export function ServerValue({ label, value, sub, tone = '' }) {
-  return (
-    <div className={`stat ${tone}`}>
-      <div className="label">{label}</div>
-      <div className="value">{value ?? '-'}</div>
-      {sub && <div className="sub">{sub}</div>}
-    </div>
   );
 }

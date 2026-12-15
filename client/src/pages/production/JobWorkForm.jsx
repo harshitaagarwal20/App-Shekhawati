@@ -21,21 +21,21 @@ import {
   FormShell,
   RHFEnumSelect,
   RHFInput,
-  RHFMasterSelect,
   RHFQty,
   RHFRecordSelect,
   RHFTextArea,
   useSubmit,
   useZodForm,
 } from '../../components/form.jsx';
-import { Alert, RecordSelect, Spinner, TextInput } from '../../components/ui.jsx';
+import { CollapsibleField, Field, RecordSelect, Spinner, TextInput } from '../../components/ui.jsx';
 import TableWrap from '../../components/TableWrap.jsx';
-import { fmtNum, todayInput } from '../../utils/format.js';
+import { fmtNum, fmtOrderStyle, fmtVendor, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 
 const schema = z.object({
   dyeIssueNo: z.string().trim().max(40).optional(),
   issueDate: z.string().min(1, 'Date is required'),
+  deliveryDate: z.string().optional(),
   // Dyeing and printing are what this store sends cloth out for. The server
   // decides what is offered (jobWork.service.js `OFFERED`); this refuses
   // anything else being submitted from a stale form.
@@ -77,6 +77,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
   const form = useZodForm(schema, {
     dyeIssueNo: '',
     issueDate: todayInput(),
+    deliveryDate: '',
     process: 'DYEING',
     vendorId: '',
     fabricIssueId: '',
@@ -121,6 +122,15 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
   const chosenRollIds = rollLines.map((l) => l.rollId).filter(Boolean);
 
   const meta = processes.find((p) => p.process === process);
+
+  /** "Navy · 100% cotton · 240 GSM · Mtr" - whichever of them the roll has. */
+  const gsm = form.watch('gsm');
+  const fabricLine = [
+    form.watch('colourCode'),
+    form.watch('content'),
+    gsm && `${gsm} GSM`,
+    form.watch('uom'),
+  ].filter(Boolean).join(', ');
 
   useEffect(() => {
     fiApi.rolls({ includeEmpty: 'true' }).then(setRolls).catch(loadFailed(setRolls, 'rolls'));
@@ -174,13 +184,12 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
       });
       setPreview(p);
 
-      // Fill the fabric characteristics from the roll, once.
-      if (p.roll && !form.getValues('colourCode')) {
-        form.setValue('colourCode', p.roll.colorCode ?? '');
-        form.setValue('content', p.roll.content ?? '');
-        form.setValue('gsm', p.roll.gsm ?? '');
-        form.setValue('uom', p.roll.uom ?? '');
-      }
+      // The fabric characteristics are the lead roll's, shown read-only, so
+      // they follow the roll every time it changes rather than only the first.
+      form.setValue('colourCode', p.roll?.colorCode ?? '');
+      form.setValue('content', p.roll?.content ?? '');
+      form.setValue('gsm', p.roll?.gsm ?? '');
+      form.setValue('uom', p.roll?.uom ?? '');
       if (standardShrinkagePct === '') {
         form.setValue('standardShrinkagePct', Number(p.standardShrinkagePctDisplay));
       }
@@ -225,6 +234,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
       return jwApi.create({
         dyeIssueNo: values.dyeIssueNo || undefined,
         issueDate: values.issueDate,
+        deliveryDate: values.deliveryDate || null,
         process: values.process,
         // C16 - the set. The server derives the header quantity and the lead
         // roll from it, so neither is sent.
@@ -273,18 +283,12 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
       onDismissBanner={() => setBanner('')}
       busy={busy}
       submitLabel={meta ? `Raise ${meta.label.toLowerCase()} job` : 'Raise job'}
-      busyLabel="Raising..."
+      busyLabel="Raising…"
       onCancel={onCancel}
       footerNote={
-        preview?.nextJobNo ? `Will be numbered ${preview.nextJobNo} — the ${meta?.label.toLowerCase()} series.` : undefined
+        preview?.nextJobNo ? `Will be numbered ${preview.nextJobNo}, the ${meta?.label.toLowerCase()} series.` : undefined
       }
     >
-      {meta && (
-        <Alert kind="info">
-          <strong>{meta.documentName}</strong> — goes to a {meta.vendorLabel.toLowerCase()}, and its
-          loss is measured as <strong>{meta.lossLabel.toLowerCase()}</strong>.
-        </Alert>
-      )}
 
       {/*
         C16 - THE ROLLS, AS A GRID.
@@ -302,7 +306,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
         <div className="card-header">
           <span>Rolls going out</span>
           <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            {rollLines.filter((l) => l.rollId).length} roll(s) · {fmtNum(qty)}{' '}
+            {rollLines.filter((l) => l.rollId).length} roll(s), {fmtNum(qty)}{' '}
             {form.watch('uom') || preview?.roll?.uom || ''} in total
           </span>
         </div>
@@ -326,7 +330,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
                       getValue={(r) => r.id}
                       getLabel={(r) => r.label}
                       aria-label="Roll"
-                      placeholder="Choose a roll..."
+                      placeholder="Choose a roll…"
                       value={l.rollId}
                       onChange={(e) => setRollLine(l.key, { rollId: e.target.value })}
                     />
@@ -387,10 +391,13 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
           <RHFInput form={form} name="issueDate" label="Date" type="date" required />
           <RHFInput
             form={form}
-            name="dyeIssueNo"
-            label="Job No"
-            hint="Left blank, the process's own series issues one."
+            name="deliveryDate"
+            label="Delivery Date"
+            type="date"
+            hint="When the fabric is due back from the job worker."
           />
+          {/* No Job No box: this form only creates, and the process's own
+              series numbers the job - the footer says which number. */}
           <RHFEnumSelect
             form={form}
             name="fabricStage"
@@ -408,8 +415,8 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
             label={meta?.vendorLabel ?? 'Vendor'}
             required
             options={vendors}
-            getLabel={(v) => `${v.vendorName} (${v.vendorCode})`}
-            placeholder={`Choose a ${meta?.vendorCategory?.toLowerCase() ?? ''} vendor...`}
+            getLabel={fmtVendor}
+            placeholder={`Choose a ${meta?.vendorCategory?.toLowerCase() ?? ''} vendor…`}
             hint="Only vendors of the right category are offered."
           />
           <RHFRecordSelect
@@ -417,7 +424,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
             name="fabricIssueId"
             label="Fabric issue"
             options={issues}
-            getLabel={(i) => `${i.issueNo} — ${fmtNum(i.fabricQtyIssued)} ${i.uom}`}
+            getLabel={(i) => `${i.issueNo}, ${fmtNum(i.fabricQtyIssued)} ${i.uom}`}
             disabled={!rollId}
             placeholder={rollId ? 'No fabric issue reference' : 'Choose a roll first'}
             noOptionsLabel={
@@ -432,7 +439,7 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
             name="orderId"
             label="Order"
             options={orders}
-            getLabel={(o) => `${o.orderNo} — ${o.style?.styleNo ?? ''}`}
+            getLabel={fmtOrderStyle}
             placeholder="No order reference"
           />
           <RHFQty form={form} name="rate" label="Rate" required hint="Job work rate per unit." />
@@ -447,16 +454,21 @@ export default function JobWorkForm({ processes = [], onSaved, onCancel }) {
           />
         </FieldGroup>
 
-        <FieldGroup title="Fabric" hint="copied from the roll — edit only if the roll record is wrong">
-          <RHFMasterSelect form={form} name="colourCode" label="Colour" listCode="ColorCode" />
-          <RHFMasterSelect form={form} name="content" label="Content" listCode="FabricContent" />
-          <RHFMasterSelect form={form} name="gsm" label="GSM" listCode="GSM" />
-          <RHFMasterSelect form={form} name="uom" label="UOM" listCode="UOM" />
-          <RHFTextArea form={form} name="remark" label="Remark" className="span-2" />
+        <FieldGroup title="Fabric" hint="as recorded on the roll">
+          {/* Not dropdowns: these belong to the roll, and a second copy here
+              that anybody could change would drift from it. */}
+          <Field label="Color / Content / GSM / UOM" className="span-2">
+            <div style={{ padding: '6px 0' }}>
+              {fabricLine || <span className="faint">Choose a roll. These come from it.</span>}
+            </div>
+          </Field>
+          <CollapsibleField label="Remark" className="span-2">
+            <RHFTextArea form={form} name="remark" label="Remark" />
+          </CollapsibleField>
         </FieldGroup>
       </div>
 
-      {previewing && !preview && <Spinner label="Calculating..." />}
+      {previewing && !preview && <Spinner label="Calculating…" />}
 
       {preview && (
         <div style={{ marginTop: 18 }}>

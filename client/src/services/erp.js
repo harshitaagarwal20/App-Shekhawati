@@ -27,9 +27,6 @@ export const masterLists = {
 
   /** Values of one list, by list CODE - the dropdown endpoint. */
   values: (code, params) => request({ method: 'GET', url: `/master-lists/values/${code}`, params }),
-  /** Several lists in one round trip: { UOM: [...], ColorCode: [...] }. */
-  manyValues: (codes, params) =>
-    request({ method: 'GET', url: '/master-lists/values', params: { codes: codes.join(','), ...params } }),
 
   addValue: (listId, body) => request({ method: 'POST', url: `/master-lists/${listId}/values`, data: body }),
   updateValue: (valueId, body) => request({ method: 'PATCH', url: `/master-lists/values/${valueId}`, data: body }),
@@ -94,6 +91,8 @@ export const orders = {
   list: (params) => requestList({ method: 'GET', url: '/orders', params }),
   get: (id) => request({ method: 'GET', url: `/orders/${id}` }),
   options: () => request({ method: 'GET', url: '/orders/options' }),
+  /** The excess band and ceiling the excess rules give this buyer or order. */
+  excessPolicy: (params) => request({ method: 'GET', url: '/orders/excess-policy', params }),
   create: (body) => request({ method: 'POST', url: '/orders', data: body }),
   update: (id, body) => request({ method: 'PATCH', url: `/orders/${id}`, data: body }),
   amend: (id, body) => request({ method: 'POST', url: `/orders/${id}/amend`, data: body }),
@@ -194,6 +193,9 @@ export const plannings = {
    * save runs - the browser never adds up a plan and decides for itself.
    */
   preview: (body) => request({ method: 'POST', url: '/plannings/preview', data: body }),
+
+  /** Fabric on hand, at job workers and still to arrive, for one style of an order. */
+  fabricStock: (params) => request({ method: 'GET', url: '/plannings/fabric-stock', params }),
 };
 
 // --- Vendor Quotations ------------------------------------------------------
@@ -268,6 +270,11 @@ export const purchaseOrders = {
     request({ method: 'POST', url: '/purchase-orders/stationery-items', data: { value } }),
   printDocument: (id) => request({ method: 'GET', url: `/purchase-orders/documents/${id}/print` }),
   approveDocument: (id, body) => request({ method: 'POST', url: `/purchase-orders/documents/${id}/approve`, data: body ?? {} }),
+  /** The rest of an approved line is not coming: close it at what arrived. */
+  close: (id, reason) => request({ method: 'POST', url: `/purchase-orders/${id}/close`, data: { reason } }),
+  /** One delivery address for the document and every line not yet decided. */
+  setDocumentAddress: (id, address) =>
+    request({ method: 'PATCH', url: `/purchase-orders/documents/${id}/address`, data: { address } }),
   rejectDocument: (id, reason) => request({ method: 'POST', url: `/purchase-orders/documents/${id}/reject`, data: { reason } }),
   update: (id, body) => request({ method: 'PATCH', url: `/purchase-orders/${id}`, data: body }),
   remove: (id) => request({ method: 'DELETE', url: `/purchase-orders/${id}` }),
@@ -332,10 +339,11 @@ export const grns = {
    */
   create: (body) => request({ method: 'POST', url: '/grns', data: body }),
   /**
-   * The register: ONE ROW PER RECEIPT DOCUMENT. A delivery that received three
-   * PO lines is one entry here, where `list` reads it as three. Same filters.
+   * The register: ONE ROW PER PURCHASE ORDER, with its receipts inside it. An
+   * order delivered on three vendor bills reads as one entry here, where
+   * `list` reads it as three. Same filters.
    */
-  listDocuments: (params) => requestList({ method: 'GET', url: '/grns/documents', params }),
+  listByPurchaseOrder: (params) => requestList({ method: 'GET', url: '/grns/by-purchase-order', params }),
   /** Multi-line: one delivery, one bill, several PO lines. */
   createDocument: (body) => request({ method: 'POST', url: '/grns/documents', data: body }),
   getDocument: (id) => request({ method: 'GET', url: `/grns/documents/${id}` }),
@@ -433,6 +441,8 @@ export const inventory = {
    * in one transaction and refuses any item that already has an opening
    * balance, so a double submit cannot double the inventory.
    */
+  /** `{ loaded }` - the sidebar hides its Opening Stock link once it is true. */
+  openingStockStatus: () => request({ method: 'GET', url: '/inventory/opening-stock/status' }),
   openingStockPreview: (rows) =>
     request({ method: 'POST', url: '/inventory/opening-stock/preview', data: { rows } }),
   openingStockApply: (rows) =>
@@ -445,6 +455,9 @@ export const inventory = {
   items: (params) => requestList({ method: 'GET', url: '/inventory/items', params }),
   item: (id) => request({ method: 'GET', url: `/inventory/items/${id}` }),
   updateItem: (id, body) => request({ method: 'PATCH', url: `/inventory/items/${id}`, data: body }),
+  /** The Item Master's "New item" - set up before its first receipt. */
+  createItem: (body) => request({ method: 'POST', url: '/inventory/items', data: body }),
+  itemsFromBom: () => request({ method: 'POST', url: '/inventory/items/from-bom' }),
   itemOptions: (params) => request({ method: 'GET', url: '/inventory/items/options', params }),
 
   rolls: (params) => requestList({ method: 'GET', url: '/inventory/rolls', params }),
@@ -455,6 +468,12 @@ export const inventory = {
   /** Grade a roll's shade band and dye lot. Closed once the roll has been cut from. */
   markRollShade: (id, body) =>
     request({ method: 'PATCH', url: `/inventory/rolls/${id}/shade`, data: body }),
+  /** Record a roll's inward inspection after the GRN. Records only; never holds the roll. */
+  inspectRoll: (id, body) =>
+    request({ method: 'PATCH', url: `/inventory/rolls/${id}/inspection`, data: body }),
+  /** The same result over several rolls. One pass/fail per roll. */
+  inspectRollBatch: (body) =>
+    request({ method: 'POST', url: '/inventory/rolls/inspection', data: body }),
   /** Takes a wrongly-loaded opening balance roll back out. Only while it is untouched. */
   reverseOpeningBalance: (id, body) =>
     request({ method: 'POST', url: `/inventory/rolls/${id}/reverse-opening-balance`, data: body }),
@@ -479,6 +498,8 @@ export const fabricIssues = {
 
   /** Creating one POSTS it: the issue and its ledger OUT are one transaction. */
   create: (body) => request({ method: 'POST', url: '/fabric-issues', data: body }),
+  /** Several rolls in one go - all post under one batch number, or none do. */
+  createBatch: (body) => request({ method: 'POST', url: '/fabric-issues/batch', data: body }),
   update: (id, body) => request({ method: 'PATCH', url: `/fabric-issues/${id}`, data: body }),
   remove: (id) => request({ method: 'DELETE', url: `/fabric-issues/${id}` }),
 
@@ -548,34 +569,12 @@ export const scrutinies = {
 
 // --- Cutting Challan (C5) ---------------------------------------------------
 //
-//  The requirement the cutting department raises BEFORE any fabric is issued.
-//  Approval-enabled: fabric may only be issued against an approved challan, and
-//  `issuableLines` is what the Fabric Issue screen offers - so the form cannot
-//  present a line the posting would refuse.
+//  Retired from the screens: cutting is now raised through the Cut Pieces
+//  Receipt and the Cutting Issue. Challans already on record can still be
+//  printed at /print/cutting-challan/:id.
 
 export const cuttingChallans = {
-  list: (params) => requestList({ method: 'GET', url: '/cutting-challans', params }),
-  get: (id) => request({ method: 'GET', url: `/cutting-challans/${id}` }),
   print: (id) => request({ method: 'GET', url: `/cutting-challans/${id}/print` }),
-  create: (body) => request({ method: 'POST', url: '/cutting-challans', data: body }),
-  update: (id, body) => request({ method: 'PATCH', url: `/cutting-challans/${id}`, data: body }),
-  remove: (id) => request({ method: 'DELETE', url: `/cutting-challans/${id}` }),
-
-  submit: (id, body) => request({ method: 'POST', url: `/cutting-challans/${id}/submit`, data: body }),
-  approve: (id, body) => request({ method: 'POST', url: `/cutting-challans/${id}/approve`, data: body }),
-  reject: (id, reason) =>
-    request({ method: 'POST', url: `/cutting-challans/${id}/reject`, data: { reason } }),
-
-  /** Abandon the outstanding quantity, deliberately and on the record. */
-  closeShort: (id, body) =>
-    request({ method: 'POST', url: `/cutting-challans/${id}/close-short`, data: body }),
-  cancel: (id, reason) =>
-    request({ method: 'POST', url: `/cutting-challans/${id}/cancel`, data: { reason } }),
-
-  /** Lines with something still outstanding, for the Fabric Issue picker. */
-  issuableLines: (params) =>
-    request({ method: 'GET', url: '/cutting-challans/issuable-lines', params }),
-  preview: (body) => request({ method: 'POST', url: '/cutting-challans/preview', data: body }),
 };
 
 // --- Cut Pieces Receipt -------------------------------------------------------
@@ -590,6 +589,212 @@ export const cutPiecesReceipts = {
   /** Pieces in hand for an order: received from cutting, less issued to stitching. */
   summary: (params) => request({ method: 'GET', url: '/cut-pieces-receipts/summary', params }),
   nextNumber: () => request({ method: 'GET', url: '/cut-pieces-receipts/next-number' }),
+  /** The order's cutting fabric issues with cloth still open - fills a new receipt. */
+  openFabric: (params) => request({ method: 'GET', url: '/cut-pieces-receipts/open-fabric', params }),
+  /** The sample check before stitching: pieces checked and defects found. */
+  recordCheck: (id, body) => request({ method: 'POST', url: `/cut-pieces-receipts/${id}/check`, data: body }),
+};
+
+// --- Stitching (Production Phase 2) ----------------------------------------
+//
+// The server holds every call to the caller's own unit; `unit` is only read
+// for Admin and the office, who choose one.
+
+export const stitching = {
+  /** Units, time slots, and whether this login records or only reads. */
+  context: () => request({ method: 'GET', url: '/stitching/context' }),
+  /** Orders and styles with cut pieces posted to the unit, and its position on each. */
+  orders: (params) => request({ method: 'GET', url: '/stitching/orders', params }),
+
+  list: (params) => requestList({ method: 'GET', url: '/stitching/records', params }),
+  get: (id) => request({ method: 'GET', url: `/stitching/records/${id}` }),
+  /** What the form fills in by itself for a unit, day, order and style. */
+  day: (params) => request({ method: 'GET', url: '/stitching/records/day', params }),
+  create: (body) => request({ method: 'POST', url: '/stitching/records', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/stitching/records/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/stitching/records/${id}` }),
+
+  hourlyGrid: (params) => request({ method: 'GET', url: '/stitching/hourly/grid', params }),
+  /** One cell. `pcs: ''` clears it. Returns the whole grid, totals and all. */
+  saveSlot: (body) => request({ method: 'PUT', url: '/stitching/hourly/slot', data: body }),
+
+  printings: {
+    list: (params) => requestList({ method: 'GET', url: '/stitching/printings', params }),
+    get: (id) => request({ method: 'GET', url: `/stitching/printings/${id}` }),
+    orders: () => request({ method: 'GET', url: '/stitching/printings/orders' }),
+    summary: (params) => request({ method: 'GET', url: '/stitching/printings/summary', params }),
+    create: (body) => request({ method: 'POST', url: '/stitching/printings', data: body }),
+    update: (id, body) => request({ method: 'PATCH', url: `/stitching/printings/${id}`, data: body }),
+    remove: (id) => request({ method: 'DELETE', url: `/stitching/printings/${id}` }),
+  },
+};
+
+// --- Ironing ---------------------------------------------------------------
+
+export const ironing = {
+  /** Units, damage types and ironers - every dropdown on the screen. */
+  context: () => request({ method: 'GET', url: '/ironing/context' }),
+  /** (order, style, unit) with stitched pieces, and where they are now. */
+  orders: () => request({ method: 'GET', url: '/ironing/orders' }),
+  /** One unit's flow on an order, and its cutting challans' status. */
+  position: (params) => request({ method: 'GET', url: '/ironing/position', params }),
+  pendingRejects: (params) => request({ method: 'GET', url: '/ironing/pending-rejects', params }),
+  list: (params) => requestList({ method: 'GET', url: '/ironing', params }),
+  get: (id) => request({ method: 'GET', url: `/ironing/${id}` }),
+  create: (body) => request({ method: 'POST', url: '/ironing', data: body }),
+  /** Also how damaged pieces are decided: pcsReIroned / pcsRejected. */
+  update: (id, body) => request({ method: 'PATCH', url: `/ironing/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/ironing/${id}` }),
+};
+
+// --- Phase 4: External QC, the Alteration Unit, the Rejected Register ------
+
+/** Opens a file the API serves behind the bearer token, in a new tab. */
+async function openBlob(url, fileName) {
+  const blob = await requestBlob({ method: 'GET', url });
+  const href = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = href;
+  a.target = '_blank';
+  a.rel = 'noopener';
+  if (fileName) a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(href), 60_000);
+}
+
+/** Phase 3 - Inline QC, taken on the line beside stitching. */
+export const inlineQc = {
+  /** Tailors, the Inform To people, check types, and this login's open count. */
+  context: () => request({ method: 'GET', url: '/inline-qc/context' }),
+  /** Orders and styles with cutting posted to the unit - the stitching list. */
+  orders: (params) => request({ method: 'GET', url: '/inline-qc/orders', params }),
+  list: (params) => requestList({ method: 'GET', url: '/inline-qc', params }),
+  get: (id) => request({ method: 'GET', url: `/inline-qc/${id}` }),
+  create: (body) => request({ method: 'POST', url: '/inline-qc', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/inline-qc/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/inline-qc/${id}` }),
+  /** The Action needed list: `scope: 'mine'` (default) or `'all'`. */
+  actions: (params) => requestList({ method: 'GET', url: '/inline-qc/actions', params }),
+  resolve: (id, note) => request({ method: 'POST', url: `/inline-qc/actions/${id}/resolve`, data: { note: note || null } }),
+  reopen: (id) => request({ method: 'POST', url: `/inline-qc/actions/${id}/reopen` }),
+};
+
+export const externalQc = {
+  /** Agencies, checkers, the five reasons. */
+  context: () => request({ method: 'GET', url: '/external-qc/context' }),
+  /** Orders and styles ironing has pressed, with the net ironed qty available. */
+  orders: () => request({ method: 'GET', url: '/external-qc/orders' }),
+  position: (params) => request({ method: 'GET', url: '/external-qc/position', params }),
+  list: (params) => requestList({ method: 'GET', url: '/external-qc', params }),
+  get: (id) => request({ method: 'GET', url: `/external-qc/${id}` }),
+  create: (body) => request({ method: 'POST', url: '/external-qc', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/external-qc/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/external-qc/${id}` }),
+  /** The inspection report - see orders.attachments for why upload sets no Content-Type. */
+  attachments: {
+    upload: (id, file) => {
+      const body = new FormData();
+      body.append('file', file);
+      return request({ method: 'POST', url: `/external-qc/${id}/attachments`, data: body });
+    },
+    remove: (id, attachmentId) => request({ method: 'DELETE', url: `/external-qc/${id}/attachments/${attachmentId}` }),
+    open: (id, attachmentId, fileName) => openBlob(`/external-qc/${id}/attachments/${attachmentId}`, fileName),
+  },
+};
+
+export const alteration = {
+  /** The Alteration Staff dropdown. */
+  context: () => request({ method: 'GET', url: '/alteration/context' }),
+  /** Orders and styles with bags still open. */
+  orders: () => request({ method: 'GET', url: '/alteration/orders' }),
+  position: (params) => request({ method: 'GET', url: '/alteration/position', params }),
+  /** The pending list. */
+  bags: (params) => requestList({ method: 'GET', url: '/alteration/bags', params }),
+  bag: (id) => request({ method: 'GET', url: `/alteration/bags/${id}` }),
+  list: (params) => requestList({ method: 'GET', url: '/alteration', params }),
+  get: (id) => request({ method: 'GET', url: `/alteration/${id}` }),
+  /** { entryDate, staffId, remarks, lines: [{ receiptId, pcsAltered, pcsNotRepairable, notRepairableReason }] } */
+  create: (body) => request({ method: 'POST', url: '/alteration', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/alteration/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/alteration/${id}` }),
+};
+
+/** Read-only: every row is written by the stage that rejected the pieces. */
+export const rejectedRegister = {
+  list: (params) => requestList({ method: 'GET', url: '/rejected-register', params }),
+  get: (id) => request({ method: 'GET', url: `/rejected-register/${id}` }),
+};
+
+// --- Phase 6: needle checking, packing, dispatch ----------------------------
+
+export const needleChecking = {
+  context: () => request({ method: 'GET', url: '/needle-checking/context' }),
+  /** Orders and styles External QC has approved, with what is still to be checked. */
+  orders: () => request({ method: 'GET', url: '/needle-checking/orders' }),
+  /** One order and style's sheet: its figures, its colours and every carton row. */
+  position: (params) => request({ method: 'GET', url: '/needle-checking/position', params }),
+  list: (params) => requestList({ method: 'GET', url: '/needle-checking', params }),
+  get: (id) => request({ method: 'GET', url: `/needle-checking/${id}` }),
+  /** { orderId, styleId, cartonQty, colorCode, size1..size10, weightKg, signedBy } */
+  create: (body) => request({ method: 'POST', url: '/needle-checking', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/needle-checking/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/needle-checking/${id}` }),
+};
+
+export const packing = {
+  context: () => request({ method: 'GET', url: '/packing/context' }),
+  /** Orders and styles with needle-checked pieces, and what is still to pack. */
+  orders: () => request({ method: 'GET', url: '/packing/orders' }),
+  /** Order qty, the style's name, and the colours Needle Checking passed. */
+  position: (params) => request({ method: 'GET', url: '/packing/position', params }),
+  list: (params) => requestList({ method: 'GET', url: '/packing', params }),
+  get: (id) => request({ method: 'GET', url: `/packing/${id}` }),
+  create: (body) => request({ method: 'POST', url: '/packing', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/packing/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/packing/${id}` }),
+};
+
+export const dispatches = {
+  context: () => request({ method: 'GET', url: '/dispatches/context' }),
+  /** The Order No dropdown: orders with packed pieces, and what is ready to go. */
+  orders: () => request({ method: 'GET', url: '/dispatches/orders' }),
+  /** { orderId, excluding } - the buyer, container, shipment details and totals a dispatch takes. */
+  preview: (params) => request({ method: 'GET', url: '/dispatches/preview', params }),
+  list: (params) => requestList({ method: 'GET', url: '/dispatches', params }),
+  get: (id) => request({ method: 'GET', url: `/dispatches/${id}` }),
+  create: (body) => request({ method: 'POST', url: '/dispatches', data: body }),
+  update: (id, body) => request({ method: 'PATCH', url: `/dispatches/${id}`, data: body }),
+  remove: (id) => request({ method: 'DELETE', url: `/dispatches/${id}` }),
+  /** dispatch-note, packing-list */
+  print: (id, kind) => request({ method: 'GET', url: `/dispatches/${id}/print/${kind}` }),
+};
+
+// --- Phase 5: final QC, spot rectification, reconciliation -----------------
+
+/**
+ * One Phase 5 register, at its own path. Every one has the same five calls -
+ * see server/src/services/productionRegister.service.js.
+ */
+export function productionRegister(path) {
+  return {
+    list: (params) => requestList({ method: 'GET', url: `/${path}`, params }),
+    get: (id) => request({ method: 'GET', url: `/${path}/${id}` }),
+    create: (body) => request({ method: 'POST', url: `/${path}`, data: body }),
+    update: (id, body) => request({ method: 'PATCH', url: `/${path}/${id}`, data: body }),
+    remove: (id) => request({ method: 'DELETE', url: `/${path}/${id}` }),
+  };
+}
+
+/** The dropdowns the registers' forms read, under the registers' own permissions. */
+export const productionLookups = {
+  orders: () => request({ method: 'GET', url: '/production-lookups/orders' }),
+  styles: () => request({ method: 'GET', url: '/production-lookups/styles' }),
+  employees: () => request({ method: 'GET', url: '/production-lookups/employees' }),
+  /** The order's styles (with quantities) and the reconciliation figures per style. */
+  orderContext: (orderId) =>
+    request({ method: 'GET', url: '/production-lookups/order-context', params: { orderId } }),
 };
 
 // --- Material Plan (C12) ----------------------------------------------------
@@ -736,6 +941,20 @@ export const workflow = {
 
 // --- Operational reports ----------------------------------------------------
 
+// --- Style & Container Summary ---------------------------------------------
+
+export const styleContainerSummary = {
+  /** `{ by: 'style' | 'container' }` - one row per style or per container. */
+  summary: (params) => request({ method: 'GET', url: '/style-container-summary', params }),
+  /** The documents behind one figure: `{ by, key, stage }`. */
+  detail: (params) => request({ method: 'GET', url: '/style-container-summary/detail', params }),
+  /** The summary as a file: `{ by, format: 'xlsx' | 'csv' }`. */
+  download: async (params) => {
+    const { blob, fileName } = await requestFile({ method: 'GET', url: '/style-container-summary/export', params });
+    saveBlob(blob, fileName ?? `style-container-summary.${params.format}`);
+  },
+};
+
 export const reports = {
   /**
    * The reports this user may run — the server has already filtered the
@@ -749,6 +968,9 @@ export const reports = {
   catalogue: (category) => request({ method: 'GET', url: '/reports', params: category ? { category } : {} }),
 
   run: (key, params) => request({ method: 'GET', url: `/reports/${key}`, params }),
+
+  /** One GRN (header id): what came in on it, and its trail in short. */
+  grnTrail: (id) => request({ method: 'GET', url: `/reports/grn-audit-trail/grns/${id}` }),
 
   /**
    * The report as a CSV, rendered on the server.
@@ -784,6 +1006,19 @@ export const reports = {
       params: clean,
     });
     saveBlob(blob, fileName ?? `${key}.csv`);
+  },
+
+  /** The same report as an Excel workbook - real numbers and dates. */
+  downloadXlsx: async (key, params = {}) => {
+    const clean = Object.fromEntries(
+      Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== ''),
+    );
+    const { blob, fileName } = await requestFile({
+      method: 'GET',
+      url: `/reports/${key}/xlsx`,
+      params: clean,
+    });
+    saveBlob(blob, fileName ?? `${key}.xlsx`);
   },
 };
 
@@ -856,10 +1091,10 @@ export const dataImports = {
   /** Its columns, which are required, and the hint for each. */
   spec: (key) => request({ method: 'GET', url: `/imports/${key}` }),
 
-  /** A blank file with just the header row. */
+  /** A blank Excel file: the header row, with dropdowns on the list columns. */
   template: async (key) => {
     const blob = await requestBlob({ method: 'GET', url: `/imports/${key}/template` });
-    saveBlob(blob, `${key}-import-template.csv`);
+    saveBlob(blob, `${key}-import-template.xlsx`);
   },
 
   /*
@@ -889,21 +1124,43 @@ export const notifications = {
   unreadCount: () => request({ method: 'GET', url: '/notifications/unread-count' }),
   /** No ids: mark everything read. */
   markRead: (ids) => request({ method: 'POST', url: '/notifications/read', data: ids ? { ids } : {} }),
+  /** No ids: clear every notification already read. */
+  dismiss: (ids) => request({ method: 'POST', url: '/notifications/dismiss', data: ids ? { ids } : { allRead: true } }),
   preferences: () => request({ method: 'GET', url: '/notifications/preferences' }),
   setPreferences: (body) => request({ method: 'PATCH', url: '/notifications/preferences', data: body }),
+  /** Your own daily summary for a day, as it would be sent. Sends nothing. */
+  dailySummary: (date) =>
+    request({ method: 'GET', url: '/notifications/daily-summary', params: date ? { date } : {} }),
 };
 
-// --- Cost sheets (FOB costing) ---------------------------------------------
+// --- The assistant ---------------------------------------------------------
 
-export const costSheets = {
-  list: (params) => requestList({ method: 'GET', url: '/cost-sheets', params }),
-  get: (id) => request({ method: 'GET', url: `/cost-sheets/${id}` }),
-  create: (body) => request({ method: 'POST', url: '/cost-sheets', data: body }),
-  update: (id, body) => request({ method: 'PATCH', url: `/cost-sheets/${id}`, data: body }),
-  remove: (id) => request({ method: 'DELETE', url: `/cost-sheets/${id}` }),
-  refreshRates: (id) => request({ method: 'POST', url: `/cost-sheets/${id}/refresh-rates` }),
-  submit: (id, body) => request({ method: 'POST', url: `/cost-sheets/${id}/submit`, data: body ?? {} }),
-  approve: (id, body) => request({ method: 'POST', url: `/cost-sheets/${id}/approve`, data: body ?? {} }),
-  reject: (id, body) => request({ method: 'POST', url: `/cost-sheets/${id}/reject`, data: body }),
-  revise: (id) => request({ method: 'POST', url: `/cost-sheets/${id}/revise` }),
+/**
+ * Questions answered by Claude from the reports and the uploaded documents.
+ * The server decides what each user's questions may look up.
+ */
+export const assistant = {
+  status: () => request({ method: 'GET', url: '/assistant' }),
+  /**
+   * One question. A few lookups and an answer take seconds, sometimes most of a
+   * minute, so this waits longer than the default 30.
+   */
+  ask: (question, history) =>
+    request({ method: 'POST', url: '/assistant/ask', data: { question, history }, timeout: 180_000 }),
+  documents: {
+    list: () => request({ method: 'GET', url: '/assistant/documents' }),
+    /**
+     * Reading and indexing a long PDF takes a while - and the first upload after
+     * a server start also loads the search model. See orders.attachments for why
+     * no Content-Type is set.
+     */
+    upload: (file, requiredPermission) => {
+      const body = new FormData();
+      body.append('file', file);
+      if (requiredPermission) body.append('requiredPermission', requiredPermission);
+      return request({ method: 'POST', url: '/assistant/documents', data: body, timeout: 300_000 });
+    },
+    remove: (id) => request({ method: 'DELETE', url: `/assistant/documents/${id}` }),
+    open: (id, fileName) => openBlob(`/assistant/documents/${id}/file`, fileName),
+  },
 };

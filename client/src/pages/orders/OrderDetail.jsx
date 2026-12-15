@@ -7,11 +7,12 @@
  */
 
 import { useCallback, useEffect, useState } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext.jsx';
 import { orders as ordersApi } from '../../services/erp.js';
 import {
   Alert,
+  CollapsibleField,
   ConfirmDialog,
   Field,
   Modal,
@@ -24,6 +25,8 @@ import {
 import OrderForm from './OrderForm.jsx';
 import { fmtDate, fmtDateTime, fmtPctFromFraction } from '../../utils/format.js';
 import TableWrap from '../../components/TableWrap.jsx';
+import { TrailTable } from '../../components/workflow.jsx';
+import { Detail, DetailSection, DetailSections, DocTitle, Figure, Figures } from '../shared/Detail.jsx';
 
 
 const fmtQty = (v) => (v === null || v === undefined ? '-' : Number(v).toLocaleString());
@@ -85,7 +88,7 @@ export default function OrderDetail() {
     return (
       <div className="card">
         <div className="loading-row">
-          <Spinner label="Loading order..." />
+          <Spinner label="Loading order…" />
         </div>
       </div>
     );
@@ -98,7 +101,11 @@ export default function OrderDetail() {
   return (
     <>
       <PageHeader
-        title={`Order ${order.orderNo}`}
+        title={
+          <DocTitle no={order.orderNo}>
+            <StatusBadge status={order.status} />
+          </DocTitle>
+        }
         actions={
           <>
             <button type="button" className="btn" onClick={() => navigate('/orders')}>
@@ -172,39 +179,39 @@ export default function OrderDetail() {
         </Alert>
       )}
 
-      {/* --- Order details ------------------------------------------------- */}
-      <div className="card" style={{ marginBottom: 16 }}>
-        <div className="card-header">Order</div>
-        <div className="card-body">
-          <div className="form-grid">
-            <Detail label="Order No" value={order.orderNo} mono />
-            <Detail label="Order Date" value={fmtDate(order.orderDate)} />
-            <Detail label="Buyer Delivery Date" value={fmtDate(order.buyerDeliveryDate)} />
-            <Detail label="Buyer" value={`${order.buyer?.buyerName} (${order.buyer?.buyerCode})`} />
-            <Detail label="Style No" value={order.style?.styleNo} mono />
-            <Detail label="Item Description" value={order.itemDescription} />
-            <Detail label="Color Code" value={order.colorCode} />
-            <Detail label="Size Group" value={order.sizeGroup} />
-            <Detail label="Currency" value={order.currency} />
-            <Detail label="Ship Mode" value={order.shipMode} />
-            <Detail label="Container No" value={order.containerNo} mono />
-            <Detail label="Bill To" value={order.billTo} className="span-2" />
-            <Detail label="Ship To" value={order.shipTo} className="span-2" />
-            {order.excessJustification && (
-              <Detail label="Excess Justification" value={order.excessJustification} className="span-2" />
-            )}
-            {order.remarks && <Detail label="Remarks" value={order.remarks} className="span-2" />}
-          </div>
+      <Figures>
+        <Figure label="Order qty" value={fmtQty(order.orderQty)} unit="pcs" />
+        <Figure
+          label="Excess"
+          value={order.excessPct != null ? fmtPctFromFraction(order.excessPct) : null}
+          tone={excessPending ? 'warn' : undefined}
+        />
+        <Figure label="Effective qty" value={fmtQty(order.effectiveQty)} unit="pcs" />
+        <Figure label="Order value" value={fmtMoney(order.orderValue)} unit={order.currency} />
+        <Figure label="Buyer delivery" value={fmtDate(order.buyerDeliveryDate)} />
+      </Figures>
 
-          {!editable.canEditStructural && usage.total > 0 && (
-            <p className="faint" style={{ fontSize: 12, marginBottom: 0 }}>
-              Quantity, style, buyer, colour, size group and excess are locked: this order already
-              has {editable.lockedBy.join(', ')}. Use <strong>Amend</strong> to change them with a
-              recorded reason.
-            </p>
+      <DetailSections>
+        <DetailSection title="Order">
+          <Detail label="Order date" value={fmtDate(order.orderDate)} />
+          <Detail label="Buyer" value={order.buyer?.buyerName} sub={order.buyer?.buyerCode} />
+          <Detail label="Style No" value={order.style?.styleNo} mono />
+          <Detail label="Item description" value={order.itemDescription} />
+          <Detail label="Color code" value={order.colorCode} />
+          <Detail label="Size group" value={order.sizeGroup} />
+          {order.excessJustification && (
+            <Detail label="Excess justification" value={order.excessJustification} className="span-2" />
           )}
-        </div>
-      </div>
+          {order.remarks && <Detail label="Remarks" value={order.remarks} className="span-2" />}
+        </DetailSection>
+        <DetailSection title="Shipping">
+          <Detail label="Currency" value={order.currency} />
+          <Detail label="Ship mode" value={order.shipMode} />
+          <Detail label="Container No" value={order.containerNo} mono />
+          <Detail label="Bill to" value={order.billTo} className="span-2" />
+          <Detail label="Ship to" value={order.shipTo} className="span-2" />
+        </DetailSection>
+      </DetailSections>
 
       {/* --- Commercial ---------------------------------------------------- */}
       <div className="card" style={{ marginBottom: 16 }}>
@@ -217,24 +224,18 @@ export default function OrderDetail() {
           )}
         </div>
         <div className="card-body">
-          <div className="form-grid">
+          <div className="form-grid detail-grid">
             <Detail label="Buyer PO No" value={order.buyerPoNo} mono />
             <Detail label="Buyer PO Date" value={fmtDate(order.buyerPoDate)} />
             <Detail label="Ex-Factory Date" value={fmtDate(order.exFactoryDate)} />
-            <Detail label="Price Terms" value={order.priceTerms} />
-            <Detail label="Payment Terms" value={order.paymentTerms} />
             <Detail
-              label="Exchange Rate"
-              value={order.exchangeRate ? `${Number(order.exchangeRate)} INR / ${order.currency ?? 'unit'}` : null}
-            />
-            <Detail
-              label="Order Value"
+              label={`Order Value${order.currency ? ` (${order.currency})` : ''}`}
               value={
-                fmtMoney(order.orderValue, order.currency) ??
+                fmtMoney(order.orderValue) ??
                 (order.pricePending ? 'Not every line is priced yet' : null)
               }
             />
-            <Detail label="Order Value (INR)" value={fmtMoney(order.orderValueInr, 'INR')} />
+            <Detail label="Order Value (INR)" value={fmtMoney(order.orderValueInr)} />
           </div>
         </div>
         <TableWrap>
@@ -243,12 +244,10 @@ export default function OrderDetail() {
               <tr>
                 <th>#</th>
                 <th>Style</th>
-                <th>Colour</th>
+                <th>Color</th>
                 <th className="num">Order qty</th>
                 <th className="num">Unit price</th>
                 <th className="num">Line value</th>
-                <th className="num">Costed FOB</th>
-                <th className="num">Margin</th>
               </tr>
             </thead>
             <tbody>
@@ -260,7 +259,6 @@ export default function OrderDetail() {
                   <td className="num">{fmtQty(l.orderQty)}</td>
                   <td className="num">{l.unitPrice != null ? Number(l.unitPrice).toFixed(4) : <span className="faint">unpriced</span>}</td>
                   <td className="num">{fmtMoney(l.lineValue) ?? '-'}</td>
-                  <LineCosting costing={(order.costing ?? []).find((c) => c.lineId === l.id)} />
                 </tr>
               ))}
             </tbody>
@@ -272,9 +270,6 @@ export default function OrderDetail() {
       <div className="card" style={{ marginBottom: 16 }}>
         <div className="card-header">
           <span>Material requirement</span>
-          <span className="faint" style={{ fontWeight: 400, fontSize: 12 }}>
-            from the Style BOM · calculated by the server
-          </span>
         </div>
         <TableWrap>
           <table className="data">
@@ -386,41 +381,7 @@ export default function OrderDetail() {
       {/* --- Trail --------------------------------------------------------- */}
       <div className="card">
         <div className="card-header">Approval &amp; amendment trail</div>
-        <TableWrap>
-          <table className="data">
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>When</th>
-                <th>Action</th>
-                <th>From &rarr; To</th>
-                <th>By</th>
-                <th>Remarks</th>
-              </tr>
-            </thead>
-            <tbody>
-              {approvals.map((a) => (
-                <tr key={a.id}>
-                  <td className="faint">{a.sequenceNo}</td>
-                  <td className="nowrap">{fmtDateTime(a.actedAt)}</td>
-                  <td>{a.action.replace(/_/g, ' ')}</td>
-                  <td className="muted">
-                    {a.fromStatus ?? '-'} &rarr; {a.toStatus ?? '-'}
-                  </td>
-                  <td>{a.actedByName ?? '-'}</td>
-                  <td className="muted">{a.remarks ?? '-'}</td>
-                </tr>
-              ))}
-              {approvals.length === 0 && (
-                <tr>
-                  <td colSpan={6} className="muted" style={{ padding: 20 }}>
-                    Nothing recorded yet.
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </TableWrap>
+        <TrailTable history={approvals} />
         {amendments.length > 0 && (
           <div className="card-body">
             <div className="fieldset-title">Amendments</div>
@@ -507,46 +468,6 @@ export default function OrderDetail() {
   );
 }
 
-/**
- * A line's margin at its agreed price, against the style's APPROVED cost
- * sheet. Red when the order is priced below cost - said when the price is
- * agreed, not discovered at the year end.
- */
-function LineCosting({ costing }) {
-  if (!costing?.costSheet) {
-    return (
-      <>
-        <td className="num faint">no approved sheet</td>
-        <td />
-      </>
-    );
-  }
-  const m = costing.margin;
-  const pct = m ? Number(m.marginPct) * 100 : null;
-  return (
-    <>
-      <td className="num">
-        <Link to={`/cost-sheets/${costing.costSheet.id}`}>
-          {Number(costing.costSheet.fobPrice ?? 0).toFixed(4)} {costing.costSheet.currency}
-        </Link>
-      </td>
-      <td className="num" style={pct !== null && pct < 0 ? { color: 'var(--danger)', fontWeight: 600 } : undefined}>
-        {pct === null ? '-' : `${pct.toFixed(1)}%`}
-      </td>
-    </>
-  );
-}
-
-function Detail({ label, value, mono, className = '' }) {
-  return (
-    <div className={`field ${className}`}>
-      <label>{label}</label>
-      <div className={mono ? 'mono' : ''} style={{ paddingTop: 2 }}>
-        {value || <span className="faint">-</span>}
-      </div>
-    </div>
-  );
-}
 
 /**
  * Prices each line and sets the commercial terms. Open after the order's
@@ -564,12 +485,10 @@ function PricingDialog({ order, onCancel, onDone }) {
     exFactoryDate: asInput(order.exFactoryDate),
     priceTerms: order.priceTerms ?? '',
     paymentTerms: order.paymentTerms ?? '',
-    exchangeRate: order.exchangeRate != null ? String(Number(order.exchangeRate)) : '',
   });
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const set = (k) => (e) => setTerms((t) => ({ ...t, [k]: e.target.value }));
-  const isInr = String(order.currency ?? '').toUpperCase() === 'INR';
 
   const total = (order.lines ?? []).reduce(
     (acc, l) => (acc === null || prices[l.id] === '' ? null : acc + Number(l.orderQty) * Number(prices[l.id])),
@@ -586,7 +505,6 @@ function PricingDialog({ order, onCancel, onDone }) {
         exFactoryDate: terms.exFactoryDate || null,
         priceTerms: terms.priceTerms,
         paymentTerms: terms.paymentTerms,
-        exchangeRate: isInr || !terms.exchangeRate ? null : terms.exchangeRate,
         lines: (order.lines ?? []).map((l) => ({ id: l.id, unitPrice: prices[l.id] === '' ? null : prices[l.id] })),
       });
       onDone();
@@ -607,7 +525,7 @@ function PricingDialog({ order, onCancel, onDone }) {
             Cancel
           </button>
           <button type="button" className="btn btn-primary" onClick={submit} disabled={busy}>
-            {busy ? 'Saving...' : 'Save'}
+            {busy ? 'Saving…' : 'Save'}
           </button>
         </>
       }
@@ -623,15 +541,6 @@ function PricingDialog({ order, onCancel, onDone }) {
           </Field>
           <Field label="Ex-Factory Date" hint="On or before the buyer delivery date.">
             <TextInput type="date" value={terms.exFactoryDate} onChange={set('exFactoryDate')} />
-          </Field>
-          <Field label="Exchange Rate" hint={isInr ? 'Not needed for an INR order.' : `Rupees per 1 ${order.currency ?? 'unit'}.`}>
-            <TextInput type="number" min="0" step="0.0001" disabled={isInr} value={terms.exchangeRate} onChange={set('exchangeRate')} />
-          </Field>
-          <Field label="Price Terms">
-            <TextInput value={terms.priceTerms} onChange={set('priceTerms')} />
-          </Field>
-          <Field label="Payment Terms">
-            <TextInput value={terms.paymentTerms} onChange={set('paymentTerms')} />
           </Field>
         </div>
         <TableWrap>
@@ -649,7 +558,7 @@ function PricingDialog({ order, onCancel, onDone }) {
               {(order.lines ?? []).map((l) => (
                 <tr key={l.id}>
                   <td>{l.lineNo}</td>
-                  <td className="mono">{l.style?.styleNo} {l.colorCode ? `· ${l.colorCode}` : ''}</td>
+                  <td className="mono">{l.style?.styleNo}{l.colorCode ? `, ${l.colorCode}` : ''}</td>
                   <td className="num">{fmtQty(l.orderQty)}</td>
                   <td className="num">
                     <TextInput
@@ -726,7 +635,7 @@ function ExcessDecisionDialog({ order, mode, onCancel, onDone }) {
             onClick={submit}
             disabled={busy || (!approving && text.trim().length < 3)}
           >
-            {busy ? 'Working...' : approving ? 'Approve' : 'Reject'}
+            {busy ? 'Working…' : approving ? 'Approve' : 'Reject'}
           </button>
         </>
       }
@@ -757,12 +666,11 @@ function ExcessDecisionDialog({ order, mode, onCancel, onDone }) {
                 onChange={(e) => setPct(e.target.value)}
               />
             </Field>
-            <p className="faint" style={{ fontSize: 12 }}>
-              The new effective quantity is calculated by the server when you approve.
-            </p>
-            <Field label="Remarks">
-              <TextArea rows={2} value={text} onChange={(e) => setText(e.target.value)} />
-            </Field>
+            <CollapsibleField>
+              <Field label="Remarks">
+                <TextArea rows={2} value={text} onChange={(e) => setText(e.target.value)} />
+              </Field>
+            </CollapsibleField>
           </>
         ) : (
           <Field label="Reason" required>
@@ -821,7 +729,7 @@ function AmendDialog({ order, onCancel, onDone }) {
             onClick={submit}
             disabled={busy || form.reason.trim().length < 5}
           >
-            {busy ? 'Recording...' : 'Record amendment'}
+            {busy ? 'Recording…' : 'Record amendment'}
           </button>
         </>
       }
@@ -829,8 +737,7 @@ function AmendDialog({ order, onCancel, onDone }) {
       <div className="modal-body">
         <Alert kind="error">{error}</Alert>
         <Alert kind="warning">
-          This order is locked by downstream documents. An amendment records what changed and why,
-          and returns any approved excess to the Director.
+          Locked by downstream documents. An approved excess returns to the Director.
         </Alert>
 
         <Field label="Reason for the amendment" required hint="At least 5 characters.">
@@ -944,7 +851,7 @@ function MeasurementSheets({ orderId, canEdit }) {
       <div className="card-body">
         {error && <Alert kind="error">{error}</Alert>}
 
-        {rows === null && <Spinner label="Loading attachments..." />}
+        {rows === null && <Spinner label="Loading attachments…" />}
 
         {rows !== null && rows.length === 0 && (
           <p className="muted" style={{ margin: 0 }}>

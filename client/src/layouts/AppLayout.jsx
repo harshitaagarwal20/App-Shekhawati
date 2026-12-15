@@ -5,6 +5,7 @@ import { useAuth } from '../context/AuthContext.jsx';
 import { navMatch, visibleNavigation } from '../config/navigation.js';
 import { ConfirmDialog } from '../components/ui.jsx';
 import NotificationBell from '../components/NotificationBell.jsx';
+import { inventory as inventoryApi } from '../services/erp.js';
 
 /**
  * Application shell.
@@ -13,7 +14,7 @@ import NotificationBell from '../components/NotificationBell.jsx';
  * carrying the breadcrumb, and the record area beneath it.
  *
  * The sidebar is an accordion rather than a flat list because the navigation is
- * twenty-seven links across nine groups. Rendering all of them at once made the
+ * some thirty links across eleven groups. Rendering all of them at once made the
  * list taller than most screens, so a user scrolled the menu to find a screen
  * instead of reading it. Now one group is open - the one holding the current
  * page - and the rest are one click away.
@@ -59,7 +60,7 @@ const ICONS = {
       <line x1="4" y1="18" x2="14" y2="18" />
     </>
   ),
-  Orders: (
+  'Orders & Planning': (
     <>
       <rect x="5" y="3" width="14" height="18" rx="2" />
       <line x1="9" y1="8" x2="15" y2="8" />
@@ -67,27 +68,11 @@ const ICONS = {
       <line x1="9" y1="16" x2="13" y2="16" />
     </>
   ),
-  Procurement: (
+  'Purchase & Stores': (
     <>
       <circle cx="9" cy="20" r="1.5" />
       <circle cx="18" cy="20" r="1.5" />
       <polyline points="2 3 5 3 8 15 19 15 21 7 6 7" />
-    </>
-  ),
-  Stores: (
-    <>
-      <polyline points="3 8 12 3 21 8 21 17 12 22 3 17 3 8" />
-      <line x1="3" y1="8" x2="12" y2="12.5" />
-      <line x1="21" y1="8" x2="12" y2="12.5" />
-    </>
-  ),
-  'Job Work': (
-    <>
-      <circle cx="12" cy="12" r="6.5" />
-      <line x1="12" y1="5.5" x2="12" y2="2.5" />
-      <line x1="12" y1="21.5" x2="12" y2="18.5" />
-      <line x1="5.5" y1="12" x2="2.5" y2="12" />
-      <line x1="21.5" y1="12" x2="18.5" y2="12" />
     </>
   ),
   'Plan Approval': (
@@ -96,7 +81,7 @@ const ICONS = {
       <polyline points="8 12.5 11 15.5 16 9" />
     </>
   ),
-  Cutting: (
+  'Fabric & Cutting': (
     <>
       <circle cx="6.5" cy="18" r="2.3" />
       <circle cx="17.5" cy="18" r="2.3" />
@@ -104,6 +89,31 @@ const ICONS = {
       <line x1="15.8" y1="16.4" x2="5" y2="4" />
     </>
   ),
+  // A needle, and the running stitch it leaves.
+  Stitching: (
+    <>
+      <line x1="4" y1="20" x2="15.5" y2="8.5" />
+      <circle cx="17.8" cy="6.2" r="2.4" />
+      <line x1="13" y1="20" x2="21" y2="20" strokeDasharray="2 2" />
+    </>
+  ),
+  // An iron - pressing is where finishing starts.
+  'Finishing & Quality': (
+    <>
+      <path d="M3 18h18v-4a5 5 0 0 0-5-5H9z" />
+      <path d="M10.5 9V6h7v3" />
+    </>
+  ),
+  // A magnifier over a tick - something looked at and passed.
+  // A carton, taped across the top - packed and ready to go.
+  'Packing & Dispatch': (
+    <>
+      <path d="M3 8l9-4 9 4v9l-9 4-9-4z" />
+      <polyline points="3 8 12 12 21 8" />
+      <line x1="12" y1="12" x2="12" y2="21" />
+    </>
+  ),
+  // A balance - two sides that have to agree.
   Administration: (
     <>
       <circle cx="12" cy="8" r="3.6" />
@@ -146,7 +156,29 @@ export default function AppLayout() {
 
   const userMenuRef = useRef(null);
 
-  const groups = useMemo(() => visibleNavigation(can), [can]);
+  /*
+   * One-time setup links (Opening Stock) leave the sidebar once the setup is
+   * done. Assumed done until the server says otherwise, so on a live system
+   * the link never flashes up and disappears; only a user who may load the
+   * stock is asked at all.
+   */
+  const [setupDone, setSetupDone] = useState(true);
+  const canLoadOpening = can('FABRIC_ROLL.CREATE');
+  useEffect(() => {
+    if (!canLoadOpening) return undefined;
+    let live = true;
+    inventoryApi
+      .openingStockStatus()
+      .then((s) => live && setSetupDone(Boolean(s?.loaded)))
+      .catch(() => {
+        /* the link stays hidden; the screen is still reachable from Stock on Hand */
+      });
+    return () => {
+      live = false;
+    };
+  }, [canLoadOpening]);
+
+  const groups = useMemo(() => visibleNavigation(can, { setupDone }), [can, setupDone]);
 
   /*
    * WHERE AM I - asked once.
@@ -280,19 +312,10 @@ export default function AppLayout() {
                   className={`nav-group-toggle ${group.label === activeGroup ? 'has-active' : ''}`}
                   onClick={() => toggleGroup(group.label)}
                   aria-expanded={isOpen}
-                  title={group.stage ? `Step ${group.stage} - ${group.label}` : group.label}
+                  title={group.label}
                 >
-                  {/* The pipeline position, at the START of the row where a
-                      sequence reads - a numbered list, not a badge. It was on
-                      the right beside the item count, and two numerals in two
-                      pills said nothing about which was which: "Procurement 3
-                      2" could as easily have been two items at stage 3. */}
-                  <span className="nav-group-stage" aria-hidden="true">
-                    {group.stage ?? ''}
-                  </span>
                   <NavIcon label={group.label} />
                   <span className="nav-group-label">{group.label}</span>
-                  <span className="nav-group-count">{group.items.length}</span>
                   <svg className="nav-chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                     <polyline points="9 6 15 12 9 18" />
                   </svg>
@@ -318,9 +341,6 @@ export default function AppLayout() {
                           title={item.hint ? `${item.label} - ${item.hint}` : item.label}
                         >
                           <span className="nav-link-label">{item.label}</span>
-                          {/* What the screen is FOR, in plain words, for staff
-                              who do not know the trade name of the document. */}
-                          {item.hint && <span className="nav-link-hint">{item.hint}</span>}
                         </Link>
                       );
                     })}
@@ -390,7 +410,7 @@ export default function AppLayout() {
               <span className="avatar" aria-hidden="true">{initials(user?.fullName || user?.username)}</span>
               <span className="who">
                 <strong>{user?.fullName}</strong>
-                <span>{user?.employee?.empId ? `${user.employee.empId} · ` : ''}{user?.username}</span>
+                <span>{user?.employee?.empId ? `${user.employee.empId}, ` : ''}{user?.username}</span>
               </span>
               <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <polyline points="6 9 12 15 18 9" />

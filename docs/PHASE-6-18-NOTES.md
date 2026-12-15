@@ -157,9 +157,11 @@ succeed.
 
 ### 3.4 Roll control
 
-`roll_no` is `UNIQUE`. `assertRollNoAvailable()` turns the constraint violation
-into a sentence naming which GRN already owns the number — before the write
-rather than after it. Roll numbers are never reused, including after deletion.
+`roll_no` is `UNIQUE` within one receipt (changed 2026-12-15 - it was global,
+but mills restart their roll numbers, so the same label arrives again on later
+receipts). `assertRollNoAvailable()` turns the constraint violation into a
+sentence naming the receipt that already has the number - before the write
+rather than after it.
 
 `rollTraceability()` walks roll → GRN → vendor → PO → buyer order, plus the
 fabric characteristics, the current location and stage, and every movement the

@@ -45,15 +45,20 @@ import HubChoice, { useHubChoice } from '../../components/HubChoice.jsx';
 import StockSummary from './StockSummary.jsx';
 import StockLedgerPage from './StockLedgerPage.jsx';
 import RollList from './RollList.jsx';
+import InventoryAnalysis from './InventoryAnalysis.jsx';
+import StockDetails from './StockDetails.jsx';
+import CostAnalysis from '../reports/CostAnalysis.jsx';
 
 const STOCK = 'stock';
 const MOVEMENT = 'movement';
 const ROLLS = 'rolls';
+const ANALYSIS = 'analysis';
+const DETAILS = 'details';
+const COST = 'cost';
 
 /*
  * `label` is the panel's heading and matches the heading of the screen it
- * opens, so what you land on is plainly what you asked for. `blurb` is the one
- * line that separates it from its neighbours.
+ * opens, so what you land on is plainly what you asked for.
  *
  * The summary is first because it answers the question people arrive with -
  * how much is there - and the other two are both ways of asking how it came to
@@ -63,20 +68,38 @@ const VIEWS = [
   {
     value: STOCK,
     label: 'Stock on Hand',
-    blurb: 'What is in the store now, per item, with its value.',
+    hint: 'What is in the store now, item by item, with its value and reorder level.',
+    permission: 'INVENTORY.VIEW',
+  },
+  {
+    value: DETAILS,
+    label: 'Stock Details',
+    hint: 'Stage-wise, product-wise and SKU-wise stock, and what is out at the dyers.',
     permission: 'INVENTORY.VIEW',
   },
   {
     value: MOVEMENT,
     label: 'Stock Movement',
-    blurb: 'Every receipt and issue that made those balances.',
+    hint: 'Every receipt and issue behind those balances - the stock ledger.',
     permission: 'STOCK_LEDGER.VIEW',
   },
   {
     value: ROLLS,
     label: 'Fabric Rolls',
-    blurb: 'Fabric counted roll by roll, and the stage each has reached.',
+    hint: 'Fabric counted the way the floor counts it: roll by roll, with its stage.',
     permission: 'FABRIC_ROLL.VIEW',
+  },
+  {
+    value: ANALYSIS,
+    label: 'Inventory Analysis',
+    hint: 'Supplier by supplier: stock held and how their cloth cuts.',
+    permission: ['INVENTORY.VIEW', 'FABRIC_ROLL.VIEW'],
+  },
+  {
+    value: COST,
+    label: 'Stock & Cost Analysis',
+    hint: 'What to reorder.',
+    permission: ['INVENTORY.VIEW'],
   },
 ];
 
@@ -107,5 +130,8 @@ export default function InventoryHub() {
    */
   if (chosen.value === MOVEMENT) return <StockLedgerPage />;
   if (chosen.value === ROLLS) return <RollList />;
+  if (chosen.value === ANALYSIS) return <InventoryAnalysis />;
+  if (chosen.value === DETAILS) return <StockDetails />;
+  if (chosen.value === COST) return <CostAnalysis />;
   return <StockSummary />;
 }

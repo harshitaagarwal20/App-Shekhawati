@@ -39,13 +39,13 @@ import {
   QtyStepper,
   ScanBox,
 } from '../../components/mobile.jsx';
-import { Field, RecordSelect, Spinner, TextArea, TextInput } from '../../components/ui.jsx';
-import { fmtNum, nowLocalInput, todayInput } from '../../utils/format.js';
+import { CollapsibleField, Field, RecordSelect, Spinner, TextArea, TextInput } from '../../components/ui.jsx';
+import { fmtDateTime, fmtNum, fmtVendor, nowLocalInput, todayInput } from '../../utils/format.js';
 import { loadFailed } from '../../services/loadFailures.js';
 
 const TYPES = [
-  { value: 'INWARD', label: 'Inward — goods coming in' },
-  { value: 'OUTWARD', label: 'Outward — goods going out' },
+  { value: 'INWARD', label: 'Inward: goods coming in' },
+  { value: 'OUTWARD', label: 'Outward: goods going out' },
 ];
 
 const PURPOSES = ['CUTTING', 'DYEING', 'PRINTING', 'STITCHING', 'RETURN', 'SAMPLING', 'OTHER'];
@@ -251,8 +251,8 @@ export default function GatePassForm({ onSaved, onCancel }) {
             options={vendorOptions ?? []}
             loading={vendorOptions === null}
             getValue={(v) => v.id}
-            getLabel={(v) => `${v.vendorName} (${v.vendorCode})`}
-            placeholder="Select vendor..."
+            getLabel={fmtVendor}
+            placeholder="Select vendor…"
             value={vendorId}
             onChange={(e) => setVendorId(e.target.value)}
           />
@@ -287,7 +287,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
         </div>
       )}
 
-      {resolving && <Spinner label="Looking it up..." />}
+      {resolving && <Spinner label="Looking it up…" />}
 
       {resolveError && (
         <FloorAlert kind="error" title="Not found">
@@ -305,7 +305,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
           {resolved && (
             <FloorAlert kind="success" title={`${resolved.reference.no} found`}>
               {resolved.reference.partyName}
-              {resolved.reference.orderNo && ` · order ${resolved.reference.orderNo}`}
+              {resolved.reference.orderNo && `, order ${resolved.reference.orderNo}`}
             </FloorAlert>
           )}
 
@@ -457,9 +457,9 @@ export default function GatePassForm({ onSaved, onCancel }) {
             >
               {variation.variationDirection === 'EXACT' && 'The count matches the document exactly.'}
               {variation.variationDirection === 'SHORT' &&
-                `Short delivery — ${fmtNum(Number(qty) - Number(receivedQty))} ${resolved.reference.uom} less than the document says.`}
+                `Short delivery: ${fmtNum(Number(qty) - Number(receivedQty))} ${resolved.reference.uom} less than the document says.`}
               {variation.variationDirection === 'EXCESS' &&
-                `Over delivery — ${fmtNum(Number(receivedQty) - Number(qty))} ${resolved.reference.uom} more than the document says.`}
+                `Over delivery: ${fmtNum(Number(receivedQty) - Number(qty))} ${resolved.reference.uom} more than the document says.`}
               <div className="faint" style={{ fontSize: 12, marginTop: 4 }}>
                 {variation.formula}
               </div>
@@ -474,13 +474,15 @@ export default function GatePassForm({ onSaved, onCancel }) {
                 onChange={(e) => setClearNow(e.target.checked)}
                 style={{ width: 20, height: 20 }}
               />
-              <span>Clear the pass now — the goods have been counted and moved.</span>
+              <span>Clear the pass now: the goods have been counted and moved.</span>
             </label>
           )}
 
-          <Field label="Remarks" className="span-2">
-            <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
-          </Field>
+          <CollapsibleField className="span-2">
+            <Field label="Remarks">
+              <TextArea rows={2} value={remarks} onChange={(e) => setRemarks(e.target.value)} />
+            </Field>
+          </CollapsibleField>
 
           <div className="floor-actions">
             <BigButton kind="ghost" onClick={onCancel}>
@@ -509,7 +511,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
           shortForm
             ? `A delivery from ${
               vendorOptions?.find((v) => v.id === vendorId)?.vendorName ?? 'this vendor'
-            }, arriving ${movementTime ? new Date(movementTime).toLocaleString() : 'now'}. `
+            }, arriving ${movementTime ? fmtDateTime(movementTime) : 'now'}. `
               + 'The order it answers is matched to it afterwards.'
             : `${fmtNum(qty)} ${resolved?.reference.uom ?? ''} of ${resolved?.reference.item ?? ''} `
               + `${type === 'INWARD' ? 'from' : 'to'} ${resolved?.reference.partyName ?? ''}, `
@@ -525,7 +527,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
               },
               {
                 label: 'Crossed at',
-                value: movementTime ? new Date(movementTime).toLocaleString() : '-',
+                value: movementTime ? fmtDateTime(movementTime) : '-',
               },
               { label: 'Document', value: 'to be allocated' },
               { label: 'Status', value: 'Pending' },
@@ -535,7 +537,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
               { label: 'Purpose', value: purpose.charAt(0) + purpose.slice(1).toLowerCase() },
               {
                 label: 'Crossed at',
-                value: movementTime ? new Date(movementTime).toLocaleString() : '-',
+                value: movementTime ? fmtDateTime(movementTime) : '-',
               },
               { label: 'Qty', value: `${fmtNum(qty)} ${resolved?.reference.uom ?? ''}` },
               {
@@ -548,7 +550,7 @@ export default function GatePassForm({ onSaved, onCancel }) {
         }
         warning={
           variation && variation.variationDirection !== 'EXACT'
-            ? `The count does not match the document — ${variation.variationPctDisplay}% variation. This will be recorded.`
+            ? `The count does not match the document: ${variation.variationPctDisplay}% variation. This will be recorded.`
             : null
         }
         confirmLabel={type === 'INWARD' ? 'Admit' : 'Release'}

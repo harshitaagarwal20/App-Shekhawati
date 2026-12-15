@@ -32,9 +32,12 @@ import {
   reconcileQuery,
   relocateRollSchema,
   markRollShadeSchema,
+  inspectRollSchema,
+  inspectRollBatchSchema,
   rollListQuery,
   stockSummaryQuery,
   updateItemSchema,
+  createItemSchema,
   openingStockSchema,
   reverseOpeningBalanceSchema,
   reverseOpeningBalanceBatchSchema,
@@ -84,6 +87,8 @@ router.post(
  *
  * Before /rolls/:id, or Express reads "opening-stock" as a roll id.
  */
+router.get('/opening-stock/status', can('FABRIC_ROLL.CREATE'), c.openingStockStatus);
+
 router.post(
   '/opening-stock/preview',
   can('FABRIC_ROLL.CREATE'),
@@ -137,6 +142,20 @@ router.post(
   c.reverseOpeningBalanceBatch,
 );
 
+/**
+ * Inward inspection over a batch - a GRN's rolls passed in one go. Before
+ * `/rolls/:id` for the same reason as the batch above.
+ *
+ * FABRIC_ROLL.EDIT, like shade grading: it is held by the store and by QC,
+ * the two desks that inspect fabric, and it moves no stock.
+ */
+router.post(
+  '/rolls/inspection',
+  can('FABRIC_ROLL.EDIT'),
+  validate({ body: inspectRollBatchSchema }),
+  c.inspectRollBatch,
+);
+
 /** One roll, with its whole chain: GRN, vendor, PO, order, and issue history. */
 router.get('/rolls/:id', can('FABRIC_ROLL.VIEW'), validate({ params: idParam }), c.getRoll);
 
@@ -164,6 +183,14 @@ router.patch(
   c.markRollShade,
 );
 
+/** Inward inspection of one roll after the GRN. Records; never holds. */
+router.patch(
+  '/rolls/:id/inspection',
+  can('FABRIC_ROLL.EDIT'),
+  validate({ params: idParam, body: inspectRollSchema }),
+  c.inspectRoll,
+);
+
 router.patch(
   '/rolls/:id/location',
   can('FABRIC_ROLL.EDIT'),
@@ -181,6 +208,16 @@ router.get(
 );
 
 router.get('/items', can('INVENTORY.VIEW'), validate({ query: itemListQuery }), c.listItems);
+
+/**
+ * The Item Master's "New item": an item set up before its first receipt, with
+ * its reorder level. Under GRN.EDIT, the same as editing one below - whoever
+ * owns receiving owns the list of what is received.
+ */
+router.post('/items', can('GRN.EDIT'), validate({ body: createItemSchema }), c.createItem);
+
+/** Sets up every item the style BOMs name and the master lacks - see itemsFromBom. */
+router.post('/items/from-bom', can('GRN.EDIT'), c.itemsFromBoms);
 router.get('/items/:id', can('INVENTORY.VIEW'), validate({ params: idParam }), c.getItem);
 
 /**
